@@ -1,0 +1,459 @@
+"""Comprehensive tests for rekha-edge control plane, failover, publisher, and revocation."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import stat
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from edge.api_client import EdgeApiClient
+from edge.config import EdgeSettings, LocalCameraSource, load_local_cameras
+from edge.endpoint_manager import EndpointManager
+from edge.health import HealthServer
+from edge.logging_utils import RedactingFilter
+from edge.main import EdgeSupervisor
+from edge.publisher import (
+    PublisherMetrics,
+    build_ffmpeg_command,
+    build_ingest_url,
+    classify_ffmpeg_failure,
+)
+from edge.state import EndpointEntry, EndpointsConfig, ServerCameraConfig, StateStore
+from edge.stream_manager import StreamManager
+from edge.telemetry import TelemetryCollector
+
+
+class FakePublisher:
+    """In-memory stand-in for StreamPublisher to test lifecycle & revocation."""
+
+    instances: list["FakePublisher"] = []
+
+    def __init__(self, *, cam_id: str, ingest_base_url: str, camera_cfg: ServerCameraConfig, **kwargs: Any) -> None:
+        self.cam_id = cam_id
+        self.ingest_base_url = ingest_base_url
+        self.camera_cfg = camera_cfg
+        self.started = False
+        self.stopped = False
+        self.metrics = PublisherMetrics(state="publishing", fps=5.0, bitrate_kbps=480.0)
+        FakePublisher.instances.append(self)
+
+    def start(self) -> None:
+        self.started = True
+        self.stopped = False
+
+    async def stop(self) -> None:
+        self.stopped = True
+        self.metrics.state = "stopped"
+
+
+def _sample_endpoints() -> EndpointsConfig:
+    return EndpointsConfig(
+        primary=EndpointEntry(
+            api_url="https://api.example.com",
+            ingest_url="srt://ingest.example.com:8890",
+            rtsps_url="rtsps://ingest.example.com:8322",
+        ),
+        backup=EndpointEntry(
+            api_url="https://server.tailnet.ts.net",
+            ingest_url="rtsp://100.64.0.10:8554",
+        ),
+    )
+
+
+def test_state_store_atomic_mode_0600_and_tightening(tmp_path: Path) -> None:
+    state_path = tmp_path / "state.json"
+    store = StateStore(state_path)
+    store.set_pairing(
+        device_id="dev_123",
+        tenant_id="tenant_a",
+        device_token="rkd_secret_token",
+        heartbeat_interval_sec=15,
+        endpoints=_sample_endpoints(),
+    )
+    if os.name == "posix":
+        mode = stat.S_IMODE(state_path.stat().st_mode)
+        assert mode == 0o600
+        os.chmod(state_path, 0o644)
+
+    reloaded = StateStore(state_path)
+    st = reloaded.load()
+    assert st.device_id == "dev_123"
+    assert st.tenant_id == "tenant_a"
+    assert st.is_paired
+    if os.name == "posix":
+        assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+
+
+def test_redacting_filter_masks_all_secrets() -> None:
+    rf = RedactingFilter()
+    rf.add_secrets(["rkd_super_secret", "my_srt_pass", "ABCD-EFGH-IJKL-MNOP"])
+
+    sample = (
+        "ffmpeg -i rtsp://admin:camPass99@192.168.1.20:554/stream1 "
+        "srt://ingest.example.com:8890?streamid=publish:tenant_a/dev_1/cam_a1::rkd_super_secret"
+        "&passphrase=my_srt_pass&latency=200000 Authorization: Bearer rkd_super_secret "
+        "code=ABCD-EFGH-IJKL-MNOP"
+    )
+    redacted = rf.redact(sample)
+    for leaked in ("camPass99", "rkd_super_secret", "my_srt_pass", "ABCD-EFGH-IJKL-MNOP"):
+        assert leaked not in redacted
+    assert "rtsp://admin:***@192.168.1.20:554/stream1" in redacted
+
+
+def test_local_cameras_yaml_and_pairing_payload_hides_credentials(tmp_path: Path) -> None:
+    cam_yaml = tmp_path / "local_cameras.yaml"
+    cam_yaml.write_text(
+        """
+cameras:
+  cam_a1:
+    source_type: rtsp
+    url: rtsp://viewer:topsecret@192.168.1.20:554/Streaming/Channels/102
+    transport: tcp
+    prefer_copy: true
+  cam_test:
+    source_type: file
+    path: /media/sample.mp4
+    loop: true
+""",
+        encoding="utf-8",
+    )
+    cams = load_local_cameras(cam_yaml)
+    assert set(cams.keys()) == {"cam_a1", "cam_test"}
+    assert cams["cam_a1"].extract_secret() == "topsecret"
+
+    collector = TelemetryCollector(ffmpeg_bin="nonexistent_ffmpeg_for_test", state_dir=tmp_path)
+    payload = collector.pairing_payload(
+        pairing_code="ABCD-1234",
+        label="site-a-nvr-01",
+        agent_version="1.0.0",
+        local_camera_ids=sorted(cams.keys()),
+    )
+    serialized = json.dumps(payload)
+    assert "topsecret" not in serialized
+    assert "192.168.1.20" not in serialized
+    assert payload["capabilities_json"]["local_cameras"] == ["cam_a1", "cam_test"]
+
+
+def test_endpoint_manager_failover_and_auto_failback() -> None:
+    now = [100.0]
+    em = EndpointManager(
+        _sample_endpoints(),
+        failure_threshold=3,
+        probe_interval_sec=300,
+        recovery_successes=2,
+        clock=lambda: now[0],
+    )
+    assert em.mode == "primary"
+    assert em.record_failure("timeout 1") is None
+    assert em.record_failure("timeout 2") is None
+    tr = em.record_failure("timeout 3")
+    assert tr is not None and tr.current == "backup"
+    assert em.active_api_url == "https://server.tailnet.ts.net"
+    assert em.active_ingest_url == "rtsp://100.64.0.10:8554"
+
+    # Not time to probe yet
+    now[0] += 60.0
+    assert not em.should_probe_primary()
+
+    # Probe interval elapsed
+    now[0] += 241.0
+    assert em.should_probe_primary()
+    assert em.record_primary_probe(True) is None
+    assert em.mode == "backup"
+
+    # Second confirmation probe succeeds promptly
+    now[0] += 5.0
+    assert em.should_probe_primary()
+    back = em.record_primary_probe(True)
+    assert back is not None and back.current == "primary"
+    assert em.active_api_url == "https://api.example.com"
+
+
+def test_build_ingest_urls_and_ffmpeg_commands() -> None:
+    srt_url, srt_fmt = build_ingest_url(
+        "srt://ingest.example.com:8890",
+        "tenant_a/dev_1/cam_a1",
+        "rkd_tok123",
+        srt_passphrase="s@fe pass",
+        srt_latency_ms=200,
+        srt_pkt_size=1316,
+    )
+    assert srt_fmt == "mpegts"
+    assert srt_url == (
+        "srt://ingest.example.com:8890"
+        "?streamid=publish:tenant_a/dev_1/cam_a1::rkd_tok123"
+        "&passphrase=s%40fe%20pass&latency=200000&pkt_size=1316"
+    )
+
+    rtsps_url, rtsps_fmt = build_ingest_url(
+        "rtsps://ingest.example.com:8322",
+        "tenant_a/dev_1/cam_a1",
+        "rkd_tok123",
+    )
+    assert rtsps_fmt == "rtsp"
+    assert rtsps_url == "rtsps://ingest.example.com:8322/tenant_a/dev_1/cam_a1?token=rkd_tok123"
+
+    src = LocalCameraSource(
+        source_type="rtsp",
+        url="rtsp://user:pass@192.168.1.20:554/stream2",
+        transport="tcp",
+        prefer_copy=True,
+    )
+    cfg = ServerCameraConfig(cam_id="cam_a1", stream_path="tenant_a/dev_1/cam_a1", fps_target=5)
+    cmd6 = build_ffmpeg_command(src, cfg, srt_url, srt_fmt, ffmpeg_major_version=6)
+    assert "-timeout" in cmd6
+    assert "-an" in cmd6
+    assert "-c:v" in cmd6 and "copy" in cmd6
+    assert cmd6[-2:] == ["mpegts", srt_url]
+
+    cmd4 = build_ffmpeg_command(src, cfg, srt_url, srt_fmt, ffmpeg_major_version=4)
+    assert "-stimeout" in cmd4
+
+    usb_src = LocalCameraSource(source_type="usb", device="/dev/video0", width=640, height=480, fps=10)
+    usb_cmd = build_ffmpeg_command(
+        usb_src,
+        cfg,
+        rtsps_url,
+        rtsps_fmt,
+        available_encoders=["libx264"],
+        hw_encoder="auto",
+    )
+    assert "libx264" in usb_cmd
+    assert "-g" in usb_cmd and "10" in usb_cmd
+    assert "-rtsp_transport" in usb_cmd
+
+
+def test_classify_ffmpeg_failure_distinguishes_lan_camera_from_server() -> None:
+    src = LocalCameraSource(source_type="rtsp", url="rtsp://admin:pw@192.168.1.20:554/s1")
+    kind_lan = classify_ffmpeg_failure(
+        ["[rtsp @ 0x1] Connection to tcp://192.168.1.20:554 failed: Connection refused"],
+        source=src,
+        ingest_base_url="srt://ingest.example.com:8890",
+        ever_published_frames=False,
+    )
+    assert kind_lan == "source"
+
+    kind_ingest = classify_ffmpeg_failure(
+        ["Could not write header for output file srt://ingest.example.com:8890: Connection refused"],
+        source=src,
+        ingest_base_url="srt://ingest.example.com:8890",
+        ever_published_frames=True,
+    )
+    assert kind_ingest == "ingest"
+
+
+@pytest.mark.asyncio
+async def test_stream_manager_reconcile_and_unmapped_isolation() -> None:
+    FakePublisher.instances.clear()
+    cams = {
+        "cam_a1": LocalCameraSource(source_type="rtsp", url="rtsp://192.168.1.20/s1"),
+    }
+    mgr = StreamManager(cams, publisher_cls=FakePublisher)  # type: ignore[arg-type]
+
+    cfg_v1 = ServerCameraConfig(
+        cam_id="cam_a1", stream_path="tenant_a/dev_1/cam_a1", config_version=1, active=True
+    )
+    cfg_unmapped = ServerCameraConfig(
+        cam_id="cam_missing", stream_path="tenant_a/dev_1/cam_missing", config_version=1, active=True
+    )
+    await mgr.reconcile([cfg_v1, cfg_unmapped], ingest_url="srt://ingest.example.com:8890", device_token="tok")
+
+    assert len(FakePublisher.instances) == 1
+    first_pub = FakePublisher.instances[0]
+    assert first_pub.started and not first_pub.stopped
+
+    telemetry = mgr.active_streams_telemetry()
+    assert telemetry["cam_a1"]["state"] == "publishing"
+    assert telemetry["cam_missing"]["state"] == "unmapped"
+
+    # Config version bump reloads cam_a1
+    cfg_v2 = cfg_v1.model_copy(update={"config_version": 2})
+    await mgr.reconcile([cfg_v2], ingest_url="srt://ingest.example.com:8890", device_token="tok")
+    assert first_pub.stopped
+    assert len(FakePublisher.instances) == 2
+
+    # Marking inactive stops publisher
+    cfg_off = cfg_v2.model_copy(update={"active": False})
+    await mgr.reconcile([cfg_off], ingest_url="srt://ingest.example.com:8890", device_token="tok")
+    assert FakePublisher.instances[1].stopped
+
+
+@pytest.mark.asyncio
+async def test_supervisor_pair_heartbeat_failover_and_revocation(tmp_path: Path) -> None:
+    FakePublisher.instances.clear()
+    primary_down = {"flag": False}
+    revoked = {"flag": False}
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("User-Agent") == "rekha-edge/1.0"
+        calls.append((request.url.host, request.url.path))
+        if request.url.path == "/api/edge/pair":
+            return httpx.Response(
+                201,
+                json={
+                    "device_id": "dev_001",
+                    "tenant_id": "tenant_a",
+                    "device_token": "rkd_tok_xyz",
+                    "heartbeat_interval_sec": 15,
+                    "endpoints": _sample_endpoints().model_dump(),
+                },
+            )
+        if request.url.path == "/health":
+            if primary_down["flag"]:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path == "/api/edge/heartbeat":
+            assert request.headers["Authorization"] == "Bearer rkd_tok_xyz"
+            if revoked["flag"]:
+                return httpx.Response(403, json={"detail": "device revoked"})
+            if request.url.host == "api.example.com" and primary_down["flag"]:
+                return httpx.Response(502, json={"detail": "bad gateway"})
+            return httpx.Response(
+                200,
+                json={
+                    "device_id": "dev_001",
+                    "tenant_id": "tenant_a",
+                    "heartbeat_interval_sec": 15,
+                    "cameras": [
+                        {
+                            "cam_id": "cam_a1",
+                            "stream_path": "tenant_a/dev_001/cam_a1",
+                            "fps_target": 5,
+                            "mode": "relay",
+                            "active": True,
+                            "config_version": 1,
+                        }
+                    ],
+                    "endpoints": _sample_endpoints().model_dump(),
+                },
+            )
+        return httpx.Response(404)
+
+    settings = EdgeSettings(
+        bootstrap_api_url="https://api.example.com",
+        bootstrap_backup_api_url="https://server.tailnet.ts.net",
+        pairing_code="PAIR-ME-1234",
+        state_file=tmp_path / "state.json",
+        local_cameras_file=tmp_path / "local_cameras.yaml",
+        failover_failure_threshold=3,
+        primary_probe_interval_sec=5,
+        primary_recovery_successes=2,
+        migrate_stagger_sec=0.0,
+        health_port=0,
+    )
+    local_cams = {"cam_a1": LocalCameraSource(source_type="rtsp", url="rtsp://192.168.1.20/s1")}
+    api = EdgeApiClient(transport=httpx.MockTransport(handler))
+    mgr = StreamManager(local_cams, migrate_stagger_sec=0.0, publisher_cls=FakePublisher)  # type: ignore[arg-type]
+    sup = EdgeSupervisor(
+        settings,
+        local_cameras=local_cams,
+        redactor=RedactingFilter(),
+        api_client=api,
+        stream_manager=mgr,
+    )
+
+    try:
+        assert await sup.ensure_paired()
+        assert settings.pairing_code is None  # cleared from memory
+        assert sup.store.state.device_token == "rkd_tok_xyz"
+
+        # Initial heartbeat starts cam_a1 on primary SRT
+        await sup.heartbeat_once()
+        assert len(FakePublisher.instances) == 1
+        assert FakePublisher.instances[0].ingest_base_url.startswith("srt://")
+
+        # Simulate primary outage -> 3 consecutive failures switch to Tailscale backup
+        primary_down["flag"] = True
+        await sup.heartbeat_once()
+        await sup.heartbeat_once()
+        await sup.heartbeat_once()
+        assert sup.endpoint_manager is not None
+        assert sup.endpoint_manager.mode == "backup"
+        assert FakePublisher.instances[-1].ingest_base_url.startswith("rtsp://100.64.0.10:8554")
+
+        # Heartbeat on backup succeeds
+        await sup.heartbeat_once()
+        assert sup.endpoint_manager.mode == "backup"
+
+        # Revocation drill -> 403 stops all publishers immediately
+        revoked["flag"] = True
+        await sup.heartbeat_once()
+        assert sup.store.state.revoked is True
+        assert all(p.stopped for p in FakePublisher.instances)
+    finally:
+        await sup.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_health_server_refuses_non_loopback() -> None:
+    with pytest.raises(ValueError, match="non-loopback"):
+        HealthServer(host="0.0.0.0", port=9108, status_provider=lambda: {"status": "ok"})
+
+
+def test_build_ingest_url_requires_three_segments() -> None:
+    with pytest.raises(ValueError, match="strictly 3 segments"):
+        build_ingest_url("srt://ingest.example.com:8890", "tenant_a/cam_only", "rkd_tok")
+    with pytest.raises(ValueError, match="strictly 3 segments"):
+        build_ingest_url("srt://ingest.example.com:8890", "a/b/c/d", "rkd_tok")
+
+
+@pytest.mark.asyncio
+async def test_supervisor_warns_when_heartbeat_returns_no_cameras(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/edge/pair":
+            return httpx.Response(
+                201,
+                json={
+                    "device_id": "dev_99",
+                    "tenant_id": "tenant_a",
+                    "device_token": "rkd_tok_99",
+                    "heartbeat_interval_sec": 15,
+                    "endpoints": _sample_endpoints().model_dump(),
+                },
+            )
+        if request.url.path == "/api/edge/heartbeat":
+            return httpx.Response(
+                200,
+                json={
+                    "device_id": "dev_99",
+                    "tenant_id": "tenant_a",
+                    "heartbeat_interval_sec": 15,
+                    "cameras": [],
+                    "endpoints": _sample_endpoints().model_dump(),
+                },
+            )
+        return httpx.Response(404)
+
+    settings = EdgeSettings(
+        bootstrap_api_url="https://api.example.com",
+        pairing_code="PAIR-99",
+        state_file=tmp_path / "state.json",
+        local_cameras_file=tmp_path / "local_cameras.yaml",
+        health_port=0,
+    )
+    cams = {"cam_a1": LocalCameraSource(source_type="rtsp", url="rtsp://192.168.1.20/s1")}
+    sup = EdgeSupervisor(
+        settings,
+        local_cameras=cams,
+        redactor=RedactingFilter(),
+        api_client=EdgeApiClient(transport=httpx.MockTransport(handler)),
+        stream_manager=StreamManager(cams, publisher_cls=FakePublisher),  # type: ignore[arg-type]
+    )
+    try:
+        assert await sup.ensure_paired()
+        with caplog.at_level("WARNING"):
+            await sup.heartbeat_once()
+        assert "do not auto-register cameras" in caplog.text
+        assert "PUT /api/tenants/tenant_a/devices/dev_99/cameras/<cam_id>" in caplog.text
+    finally:
+        await sup.shutdown()

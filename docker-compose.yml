@@ -1,0 +1,30 @@
+services:
+  rekha-edge:
+    build:
+      context: .
+      args:
+        INSTALL_MOTION: "false"
+    container_name: rekha-edge
+    restart: unless-stopped
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    # Host networking lets the container reach LAN RTSP cameras, ONVIF multicast,
+    # and the host's Tailscale interface without extra NAT rules.
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      STATE_FILE: /var/lib/rekha-edge/state.json
+      LOCAL_CAMERAS_FILE: /etc/rekha-edge/local_cameras.yaml
+    volumes:
+      - ./data:/var/lib/rekha-edge
+      - ./config/local_cameras.yaml:/etc/rekha-edge/local_cameras.yaml:ro
+      # Uncomment if using local MP4 files:
+      # - ./media:/media:ro
+    # Uncomment if passing through USB cameras:
+    # devices:
+    #   - /dev/video0:/dev/video0
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

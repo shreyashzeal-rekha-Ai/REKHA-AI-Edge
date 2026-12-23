@@ -1,0 +1,20 @@
+# Maps server-assigned cam_id -> local LAN/USB/file video source.
+# IMPORTANT: Local camera credentials stay ONLY on this edge device
+# and are NEVER uploaded to RekhaAIServer.
+cameras:
+  cam_a1:
+    source_type: rtsp
+    url: rtsp://viewer:secret@192.168.1.20:554/Streaming/Channels/102  # prefer sub-stream for AI
+    transport: tcp
+    prefer_copy: true        # H.264/H.265 passthrough (zero CPU encode) when codec compatible
+  cam_a2:
+    source_type: usb
+    device: /dev/video0
+    width: 1280
+    height: 720
+    fps: 10
+  cam_test:
+    source_type: file
+    path: /media/sample_lobby.mp4
+    loop: true
+    prefer_copy: true
