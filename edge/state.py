@@ -136,8 +136,24 @@ class StateStore:
                 except OSError as exc:
                     logger.warning("Unable to inspect state file mode: %s", exc)
 
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            self._state = EdgeState.model_validate(raw)
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                self._state = EdgeState.model_validate(raw)
+            except Exception as exc:
+                backup_path = self.path.with_suffix(
+                    f"{self.path.suffix}.corrupt.{int(datetime.now(timezone.utc).timestamp())}"
+                )
+                logger.error(
+                    "State file %s is corrupt (%s); backing up to %s and starting unpaired",
+                    self.path,
+                    exc,
+                    backup_path,
+                )
+                try:
+                    os.replace(self.path, backup_path)
+                except OSError as move_exc:
+                    logger.warning("Could not back up corrupt state file: %s", move_exc)
+                self._state = EdgeState()
             return self.state
 
     def save(self) -> None:

@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -222,14 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-=======
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-.pytest_cache/
-.env
+
+# REKHA-AI-Edge local state, configs, and secrets
 data/
 config/local_cameras.yaml
-*.log
->>>>>>> 5813731 (initial commit)
+.env.*
+!.env.example
+*.swp
+*.swo
+*~

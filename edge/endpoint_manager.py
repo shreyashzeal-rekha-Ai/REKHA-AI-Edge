@@ -86,7 +86,7 @@ class EndpointManager:
             if self.preferred_primary_protocol == "rtsps" and entry.rtsps_url:
                 return entry.rtsps_url
             return entry.ingest_url or entry.rtsps_url
-        return entry.ingest_url
+        return entry.ingest_url or entry.rtsps_url
 
     @property
     def consecutive_failures(self) -> int:

@@ -112,8 +112,6 @@ def select_video_encoder(
         return "h264_nvenc"
     if "h264_nvenc" in available_encoders:
         return "h264_nvenc"
-    if "h264_v4l2m2m" in available_encoders and "raspberry_pi" in hw_class:
-        return "h264_v4l2m2m"
     return "libx264"
 
 
@@ -175,11 +173,15 @@ def build_ffmpeg_command(
         encoder = select_video_encoder(hw_encoder, available_encoders or [], hw_class=hw_class)
         fps = max(1, camera_cfg.fps_target)
         gop = fps * 2
-        cmd.extend(["-c:v", encoder, "-pix_fmt", "yuv420p", "-r", str(fps), "-g", str(gop)])
-        if encoder == "libx264":
-            cmd.extend(["-preset", "ultrafast", "-tune", "zerolatency"])
-        elif encoder == "h264_nvenc":
-            cmd.extend(["-preset", "p1", "-tune", "ll"])
+        if encoder == "h264_vaapi":
+            cmd.extend(["-vaapi_device", "/dev/dri/renderD128", "-vf", "format=nv12,hwupload"])
+            cmd.extend(["-c:v", encoder, "-r", str(fps), "-g", str(gop)])
+        else:
+            cmd.extend(["-c:v", encoder, "-pix_fmt", "yuv420p", "-r", str(fps), "-g", str(gop)])
+            if encoder == "libx264":
+                cmd.extend(["-preset", "ultrafast", "-tune", "zerolatency"])
+            elif encoder == "h264_nvenc":
+                cmd.extend(["-preset", "p1", "-tune", "ll"])
         if source.bitrate_kbps:
             kbps = f"{source.bitrate_kbps}k"
             cmd.extend(["-b:v", kbps, "-maxrate", kbps, "-bufsize", f"{source.bitrate_kbps * 2}k"])

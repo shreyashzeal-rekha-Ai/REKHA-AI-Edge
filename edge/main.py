@@ -54,7 +54,10 @@ class EdgeSupervisor:
         self.started_at = time.monotonic()
 
         self.store = state_store or StateStore(settings.state_file)
-        self.api = api_client or EdgeApiClient(timeout_sec=settings.request_timeout_sec)
+        self.api = api_client or EdgeApiClient(
+            timeout_sec=settings.request_timeout_sec,
+            user_agent=f"rekha-edge/{settings.agent_version}",
+        )
         self.telemetry = telemetry or TelemetryCollector(
             ffmpeg_bin=settings.ffmpeg_bin,
             state_dir=settings.state_file.parent,
@@ -407,12 +410,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     env_path = Path(args.env_file)
+    missing_explicit_env = not env_path.exists() and args.env_file != ".env"
     if env_path.exists():
         settings = EdgeSettings(_env_file=str(env_path))
     else:
         settings = EdgeSettings()
 
     redactor = configure_logging(level=settings.log_level, log_file=settings.log_file)
+    if missing_explicit_env:
+        logger.warning("Specified --env-file %s does not exist; using environment/defaults", env_path)
     local_cameras = load_local_cameras(settings.local_cameras_file)
 
     if args.check_config:

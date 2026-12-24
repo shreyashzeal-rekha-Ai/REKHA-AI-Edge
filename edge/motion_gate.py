@@ -166,12 +166,20 @@ class MotionGatedWorker:
         self._tail_sec = tail_sec
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._publisher: Optional[Any] = None
+        self._stop_task: Optional[asyncio.Task[Any]] = None
         self._monitor: Optional[MotionGateMonitor] = None
         self._started = False
 
     def start(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._started = True
+        if self.source.source_type == "usb":
+            logger.warning(
+                "[%s] mode=motion_gate on USB device %r opens a second capture handle "
+                "which may conflict with FFmpeg on single-consumer V4L2/DirectShow devices",
+                self.cam_id,
+                self.source.device,
+            )
         self._monitor = MotionGateMonitor(
             cam_id=self.cam_id,
             source=self.source,
@@ -192,6 +200,26 @@ class MotionGatedWorker:
             self._loop.call_soon_threadsafe(self._schedule_publisher_stop)
 
     def _ensure_publisher_started(self) -> None:
+        if not self._started:
+            return
+        if self._stop_task is not None and not self._stop_task.done():
+            # Wait for previous publisher shutdown to complete before starting a new one
+            pending = self._stop_task
+            self._stop_task = asyncio.create_task(self._start_after_stop(pending))
+            return
+        if self._publisher is None:
+            self._publisher = self._publisher_factory()
+        self._publisher.start()
+
+    async def _start_after_stop(self, pending: asyncio.Task[Any]) -> None:
+        try:
+            await pending
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning("[%s] Error waiting for previous publisher stop: %s", self.cam_id, exc)
+        if not self._started or not self._monitor or not self._monitor.motion_active:
+            return
         if self._publisher is None:
             self._publisher = self._publisher_factory()
         self._publisher.start()
@@ -200,13 +228,28 @@ class MotionGatedWorker:
         if self._publisher is not None and self._loop is not None:
             pub = self._publisher
             self._publisher = None
-            asyncio.create_task(pub.stop())
+            prev = self._stop_task
+
+            async def _stop_seq() -> None:
+                if prev is not None and not prev.done():
+                    await prev
+                await pub.stop()
+
+            self._stop_task = asyncio.create_task(_stop_seq())
 
     async def stop(self) -> None:
         self._started = False
         if self._monitor:
             self._monitor.stop()
             self._monitor = None
+        if self._stop_task is not None:
+            task = self._stop_task
+            self._stop_task = None
+            if not task.done():
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         if self._publisher:
             await self._publisher.stop()
             self._publisher = None
