@@ -28,6 +28,7 @@ def _camera_signature(cfg: ServerCameraConfig, ingest_url: str, device_token: st
         cfg.config_version,
         cfg.mode,
         cfg.fps_target,
+        cfg.edge_send_fps,
         cfg.active,
         ingest_url,
         device_token,
@@ -195,11 +196,12 @@ class StreamManager:
                     if stagger_sec > 0 and migrated_any:
                         await asyncio.sleep(stagger_sec)
                     logger.info(
-                        "[%s] Reloading publisher (config_version=%d, mode=%s, fps=%d)",
+                        "[%s] Reloading publisher (config_version=%d, mode=%s, fps=%d, edge_send_fps=%s)",
                         cfg.cam_id,
                         cfg.config_version,
                         cfg.mode,
                         cfg.fps_target,
+                        cfg.edge_send_fps,
                     )
                     await existing.worker.stop()
                     migrated_any = True
@@ -244,9 +246,11 @@ class StreamManager:
         out: dict[str, dict[str, Any]] = {}
         for cam_id, managed in self._workers.items():
             if isinstance(managed.worker, MotionGatedWorker):
-                out[cam_id] = managed.worker.metrics_dict()
+                entry = dict(managed.worker.metrics_dict())
             else:
-                out[cam_id] = managed.worker.metrics.to_dict()
+                entry = dict(managed.worker.metrics.to_dict())
+            entry["send_fps_cap"] = managed.camera_cfg.edge_send_fps
+            out[cam_id] = entry
         for cam_id in self._unmapped_ids:
             out[cam_id] = {"state": "unmapped", "fps": 0.0, "bitrate_kbps": 0.0, "reconnects": 0}
         for cam_id in self._inactive_ids:

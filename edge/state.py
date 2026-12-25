@@ -33,6 +33,7 @@ class ServerCameraConfig(BaseModel):
     stream_path: str
     source_type: Optional[str] = None
     fps_target: int = Field(default=5, ge=1, le=60)
+    edge_send_fps: Optional[int] = Field(default=None, ge=1, le=60)
     mode: str = Field(default="relay")
     enabled_features: list[str] = Field(default_factory=list)
     zones_json: dict[str, Any] = Field(default_factory=dict)

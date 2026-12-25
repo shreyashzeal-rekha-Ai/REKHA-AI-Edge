@@ -457,3 +457,99 @@ async def test_supervisor_warns_when_heartbeat_returns_no_cameras(
         assert "PUT /api/tenants/tenant_a/devices/dev_99/cameras/<cam_id>" in caplog.text
     finally:
         await sup.shutdown()
+
+
+def test_edge_send_fps_overrides_stream_copy_and_caps_usb(caplog: pytest.LogCaptureFixture) -> None:
+    rtsp_src = LocalCameraSource(
+        source_type="rtsp",
+        url="rtsp://user:pass@192.168.1.20:554/stream1",
+        transport="tcp",
+        prefer_copy=True,
+    )
+    ingest_url, fmt = build_ingest_url(
+        "srt://ingest.example.com:8890",
+        "tenant_a/dev_1/cam_a1",
+        "rkd_tok123",
+    )
+
+    # Without edge_send_fps, prefer_copy keeps -c:v copy
+    cfg_native = ServerCameraConfig(
+        cam_id="cam_a1", stream_path="tenant_a/dev_1/cam_a1", fps_target=5, edge_send_fps=None
+    )
+    cmd_native = build_ffmpeg_command(rtsp_src, cfg_native, ingest_url, fmt)
+    assert "-c:v" in cmd_native and cmd_native[cmd_native.index("-c:v") + 1] == "copy"
+    assert "-vf" not in cmd_native
+
+    # With edge_send_fps=3, edge transcodes with fps=3 filter so extra frames are not sent
+    cfg_capped = ServerCameraConfig(
+        cam_id="cam_a1", stream_path="tenant_a/dev_1/cam_a1", fps_target=10, edge_send_fps=3
+    )
+    cmd_capped = build_ffmpeg_command(
+        rtsp_src,
+        cfg_capped,
+        ingest_url,
+        fmt,
+        available_encoders=["libx264"],
+        hw_encoder="auto",
+    )
+    assert "copy" not in cmd_capped
+    assert "-vf" in cmd_capped and cmd_capped[cmd_capped.index("-vf") + 1] == "fps=3"
+    assert "-r" in cmd_capped and cmd_capped[cmd_capped.index("-r") + 1] == "3"
+    assert "-g" in cmd_capped and cmd_capped[cmd_capped.index("-g") + 1] == "6"
+
+    # With allow_transcode=False, safely falls back to stream copy and logs warning
+    with caplog.at_level("WARNING"):
+        cmd_no_tc = build_ffmpeg_command(
+            rtsp_src, cfg_capped, ingest_url, fmt, allow_transcode=False
+        )
+    assert "-c:v" in cmd_no_tc and cmd_no_tc[cmd_no_tc.index("-c:v") + 1] == "copy"
+    assert "allow_transcode=False" in caplog.text
+
+    # USB camera input framerate is capped to min(source.fps, edge_send_fps)
+    usb_src = LocalCameraSource(source_type="usb", device="/dev/video0", width=640, height=480, fps=15)
+    cmd_usb = build_ffmpeg_command(
+        usb_src,
+        cfg_capped,
+        ingest_url,
+        fmt,
+        available_encoders=["libx264"],
+        hw_encoder="auto",
+    )
+    assert "-framerate" in cmd_usb and cmd_usb[cmd_usb.index("-framerate") + 1] == "3"
+    assert "-vf" in cmd_usb and cmd_usb[cmd_usb.index("-vf") + 1] == "fps=3"
+
+    # VAAPI encoder combines fps filter with format/hwupload
+    cmd_vaapi = build_ffmpeg_command(
+        rtsp_src,
+        cfg_capped,
+        ingest_url,
+        fmt,
+        available_encoders=["h264_vaapi"],
+        hw_encoder="h264_vaapi",
+    )
+    assert cmd_vaapi[cmd_vaapi.index("-vf") + 1] == "fps=3,format=nv12,hwupload"
+
+
+@pytest.mark.asyncio
+async def test_stream_manager_reloads_on_edge_send_fps_change_and_reports_telemetry() -> None:
+    FakePublisher.instances.clear()
+    cams = {"cam_a1": LocalCameraSource(source_type="rtsp", url="rtsp://192.168.1.20/s1")}
+    mgr = StreamManager(cams, publisher_cls=FakePublisher)  # type: ignore[arg-type]
+
+    cfg_1 = ServerCameraConfig(
+        cam_id="cam_a1",
+        stream_path="tenant_a/dev_1/cam_a1",
+        config_version=1,
+        fps_target=5,
+        edge_send_fps=None,
+    )
+    await mgr.reconcile([cfg_1], ingest_url="srt://ingest.example.com:8890", device_token="tok")
+    assert mgr.active_streams_telemetry()["cam_a1"]["send_fps_cap"] is None
+
+    # Updating edge_send_fps triggers reload even without config_version bump
+    cfg_2 = cfg_1.model_copy(update={"edge_send_fps": 2})
+    await mgr.reconcile([cfg_2], ingest_url="srt://ingest.example.com:8890", device_token="tok")
+    assert FakePublisher.instances[0].stopped
+    assert len(FakePublisher.instances) == 2
+    assert mgr.active_streams_telemetry()["cam_a1"]["send_fps_cap"] == 2
+

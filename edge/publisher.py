@@ -131,6 +131,11 @@ def build_ffmpeg_command(
     """Build safe argv list (never shell=True) for outbound video publishing."""
     cmd: list[str] = [ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "info"]
 
+    # Server-configured outbound FPS cap (overrides stream copy so fewer frames leave the edge)
+    send_fps_cap = int(camera_cfg.edge_send_fps) if camera_cfg.edge_send_fps is not None else None
+    if send_fps_cap is not None:
+        send_fps_cap = max(1, send_fps_cap)
+
     # Input arguments
     if source.source_type == "rtsp":
         assert source.url is not None
@@ -141,12 +146,16 @@ def build_ffmpeg_command(
         cmd.extend(["-i", source.url])
     elif source.source_type == "usb":
         assert source.device is not None
+        if send_fps_cap is not None:
+            usb_fps = min(source.fps, send_fps_cap) if source.fps else send_fps_cap
+        else:
+            usb_fps = source.fps or camera_cfg.fps_target
         cmd.extend(
             build_usb_input_args(
                 source.device,
                 width=source.width,
                 height=source.height,
-                fps=source.fps or camera_cfg.fps_target,
+                fps=usb_fps,
             )
         )
     elif source.source_type == "file":
@@ -166,17 +175,27 @@ def build_ffmpeg_command(
         source.prefer_copy
         and source.source_type in {"rtsp", "file"}
         and source.bitrate_kbps is None
+        and send_fps_cap is None
     )
+    if send_fps_cap is not None and not allow_transcode and source.source_type in {"rtsp", "file"}:
+        logger.warning(
+            "[%s] edge_send_fps=%d requested, but allow_transcode=False; falling back to stream copy",
+            camera_cfg.cam_id,
+            send_fps_cap,
+        )
     if can_copy or not allow_transcode:
         cmd.extend(["-c:v", "copy"])
     else:
         encoder = select_video_encoder(hw_encoder, available_encoders or [], hw_class=hw_class)
-        fps = max(1, camera_cfg.fps_target)
+        fps = max(1, send_fps_cap if send_fps_cap is not None else camera_cfg.fps_target)
         gop = fps * 2
         if encoder == "h264_vaapi":
-            cmd.extend(["-vaapi_device", "/dev/dri/renderD128", "-vf", "format=nv12,hwupload"])
+            vf = f"fps={fps},format=nv12,hwupload" if send_fps_cap is not None else "format=nv12,hwupload"
+            cmd.extend(["-vaapi_device", "/dev/dri/renderD128", "-vf", vf])
             cmd.extend(["-c:v", encoder, "-r", str(fps), "-g", str(gop)])
         else:
+            if send_fps_cap is not None:
+                cmd.extend(["-vf", f"fps={fps}"])
             cmd.extend(["-c:v", encoder, "-pix_fmt", "yuv420p", "-r", str(fps), "-g", str(gop)])
             if encoder == "libx264":
                 cmd.extend(["-preset", "ultrafast", "-tune", "zerolatency"])
