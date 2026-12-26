@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
@@ -23,6 +24,7 @@ class _ManagedWorker:
 
 
 def _camera_signature(cfg: ServerCameraConfig, ingest_url: str, device_token: str) -> tuple[Any, ...]:
+    src_hash = hashlib.sha256((cfg.source_url or "").encode("utf-8")).hexdigest()[:16] if cfg.source_url else ""
     return (
         cfg.stream_path,
         cfg.config_version,
@@ -30,6 +32,7 @@ def _camera_signature(cfg: ServerCameraConfig, ingest_url: str, device_token: st
         cfg.fps_target,
         cfg.edge_send_fps,
         cfg.active,
+        src_hash,
         ingest_url,
         device_token,
     )
@@ -177,9 +180,25 @@ class StreamManager:
                     continue
 
                 source = self.local_cameras.get(cfg.cam_id)
+                if source is None and cfg.source_type == "rtsp" and cfg.source_url:
+                    try:
+                        candidate = LocalCameraSource(
+                            source_type="rtsp",
+                            url=cfg.source_url,
+                            transport="tcp",
+                        )
+                        candidate.validate_source(cfg.cam_id)
+                        source = candidate
+                    except Exception as exc:
+                        logger.warning(
+                            "[%s] Invalid server-supplied RTSP source_url (%s)",
+                            cfg.cam_id,
+                            type(exc).__name__,
+                        )
+                        source = None
                 if source is None:
                     logger.warning(
-                        "[%s] Server assigned camera has no entry in local_cameras.yaml",
+                        "[%s] Server assigned camera has no entry in local_cameras.yaml and no valid server RTSP URL",
                         cfg.cam_id,
                     )
                     self._unmapped_ids.add(cfg.cam_id)

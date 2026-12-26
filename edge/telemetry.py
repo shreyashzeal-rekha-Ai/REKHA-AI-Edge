@@ -102,6 +102,28 @@ def read_cpu_temp_c() -> Optional[float]:
     return None
 
 
+def _can_use_encoder(ffmpeg_resolved: str, encoder: str) -> bool:
+    """Quickly verify a hardware encoder can initialize on this host/container."""
+    if encoder == "libx264":
+        return True
+    cmd = [ffmpeg_resolved, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    if encoder == "h264_vaapi":
+        if not Path("/dev/dri/renderD128").exists():
+            return False
+        cmd.extend(["-vaapi_device", "/dev/dri/renderD128"])
+    cmd.extend(["-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.2:r=5"])
+    if encoder == "h264_vaapi":
+        cmd.extend(["-vf", "format=nv12,hwupload"])
+    else:
+        cmd.extend(["-pix_fmt", "yuv420p"])
+    cmd.extend(["-frames:v", "1", "-c:v", encoder, "-f", "null", "-"])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=4, check=False)
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def probe_ffmpeg_capabilities(ffmpeg_bin: str = "ffmpeg") -> dict[str, Any]:
     """Probe FFmpeg availability, major version, SRT support, and H.264 encoders."""
     resolved = shutil.which(ffmpeg_bin) or ffmpeg_bin
@@ -151,7 +173,8 @@ def probe_ffmpeg_capabilities(ffmpeg_bin: str = "ffmpeg") -> dict[str, Any]:
             check=False,
         )
         candidates = ("h264_nvenc", "h264_v4l2m2m", "h264_vaapi", "libx264")
-        found = [name for name in candidates if name in encs.stdout]
+        listed = [name for name in candidates if name in encs.stdout]
+        found = [name for name in listed if _can_use_encoder(resolved, name)]
         info["encoders"] = found
         hw = []
         for enc, accel in (

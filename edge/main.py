@@ -290,6 +290,15 @@ class EdgeSupervisor:
             active_endpoint=self.endpoint_manager.mode,
         )
 
+        for cam in resp.cameras:
+            if cam.source_type == "rtsp" and cam.source_url:
+                try:
+                    secret = LocalCameraSource(source_type="rtsp", url=cam.source_url).extract_secret()
+                    if secret:
+                        self.redactor.add_secret(secret)
+                except Exception:
+                    pass
+
         await self.stream_manager.reconcile(
             resp.cameras,
             ingest_url=self.endpoint_manager.active_ingest_url,
