@@ -231,6 +231,11 @@ def classify_ffmpeg_failure(
     ingest_host = (urlparse(ingest_base_url).hostname or "").lower()
     source_host = (urlparse(source.url).hostname or "").lower() if source.url else ""
 
+    if any(
+        marker in joined
+        for marker in ("received signal 15", "received signal 2", "exiting normally, received signal")
+    ):
+        return "shutdown"
     if source.source_type == "file" and "no such file or directory" in joined:
         return "source"
     if source.source_type == "usb" and ("no such file" in joined or "cannot open video device" in joined):
@@ -324,10 +329,18 @@ class StreamPublisher:
 
         self.metrics = PublisherMetrics(state="starting")
         self._stop_event = asyncio.Event()
+        self._shutting_down = False
         self._task: Optional[asyncio.Task[None]] = None
         self._proc: Optional[asyncio.subprocess.Process] = None
 
+    def begin_shutdown(self) -> None:
+        """Flag shutdown immediately so exiting FFmpeg children never trigger failover or respawn."""
+        self._shutting_down = True
+        self._stop_event.set()
+
     def start(self) -> None:
+        if self._shutting_down:
+            return
         if self._task and not self._task.done():
             return
         self._stop_event.clear()
@@ -369,7 +382,7 @@ class StreamPublisher:
 
     async def _run_loop(self) -> None:
         attempt = 0
-        while not self._stop_event.is_set():
+        while not self._stop_event.is_set() and not self._shutting_down:
             started_at = time.monotonic()
             ever_published = False
             reported_stable = False
@@ -436,7 +449,7 @@ class StreamPublisher:
                 self._consume_stderr(self._proc.stderr, stderr_tail)
             )
             stalled = False
-            while self._proc.returncode is None and not self._stop_event.is_set():
+            while self._proc.returncode is None and not self._stop_event.is_set() and not self._shutting_down:
                 await asyncio.sleep(1.0)
                 now = time.monotonic()
                 if self.metrics.has_published_progress:
@@ -458,7 +471,7 @@ class StreamPublisher:
                     await self._terminate_process()
                     break
 
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or self._shutting_down:
                 await self._terminate_process()
                 reader_task.cancel()
                 try:
@@ -477,6 +490,9 @@ class StreamPublisher:
             self.metrics.fps = 0.0
             self.metrics.bitrate_kbps = 0.0
 
+            if self._stop_event.is_set() or self._shutting_down:
+                break
+
             if (time.monotonic() - started_at) >= _STABLE_RESET_SEC and not stalled:
                 attempt = 0
 
@@ -486,10 +502,22 @@ class StreamPublisher:
                 ingest_base_url=self.ingest_base_url,
                 ever_published_frames=ever_published,
             )
+            if rc in (-15, -2, 143, 130):
+                kind = "shutdown"
+
+            tail_summary = redact_text(stderr_tail[-1]) if stderr_tail else "no stderr"
+            if kind == "shutdown":
+                logger.info(
+                    "[%s] FFmpeg exited due to signal/shutdown (rc=%s); ignoring for failover: %s",
+                    self.cam_id,
+                    rc,
+                    tail_summary,
+                )
+                break
+
             self.metrics.reconnects += 1
             self.metrics.state = "reconnecting"
 
-            tail_summary = redact_text(stderr_tail[-1]) if stderr_tail else "no stderr"
             logger.warning(
                 "[%s] FFmpeg exited (rc=%s, kind=%s, stalled=%s): %s",
                 self.cam_id,
@@ -498,9 +526,11 @@ class StreamPublisher:
                 stalled,
                 tail_summary,
             )
-            if kind == "ingest" and self._on_ingest_failure:
+            if kind == "ingest" and self._on_ingest_failure and not self._shutting_down:
                 self._on_ingest_failure(self.cam_id, tail_summary)
 
+            if self._stop_event.is_set() or self._shutting_down:
+                break
             await self._sleep_backoff(attempt)
             attempt += 1
 

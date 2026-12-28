@@ -369,18 +369,28 @@ async def test_supervisor_pair_heartbeat_failover_and_revocation(tmp_path: Path)
         assert len(FakePublisher.instances) == 1
         assert FakePublisher.instances[0].ingest_base_url.startswith("srt://")
 
-        # Simulate primary outage -> 3 consecutive failures switch to Tailscale backup
+        # Simulate primary API HTTP 502 while SRT publisher is healthy -> API fails over, SRT stays on primary
         primary_down["flag"] = True
         await sup.heartbeat_once()
         await sup.heartbeat_once()
         await sup.heartbeat_once()
         assert sup.endpoint_manager is not None
-        assert sup.endpoint_manager.mode == "backup"
-        assert FakePublisher.instances[-1].ingest_base_url.startswith("rtsp://100.64.0.10:8554")
+        assert sup.endpoint_manager.api_mode == "backup"
+        assert sup.endpoint_manager.mode == "primary"
+        assert FakePublisher.instances[-1].ingest_base_url.startswith("srt://")
 
-        # Heartbeat on backup succeeds
+        # Heartbeat on backup API succeeds while primary SRT remains untouched
+        await sup.heartbeat_once()
+        assert sup.endpoint_manager.api_mode == "backup"
+        assert sup.endpoint_manager.mode == "primary"
+
+        # Actual ingest failures switch ingest tunnel to Tailscale backup
+        sup._on_ingest_failure("cam_a1", "srt: connection timed out")
+        sup._on_ingest_failure("cam_a1", "srt: connection timed out")
+        sup._on_ingest_failure("cam_a1", "srt: connection timed out")
         await sup.heartbeat_once()
         assert sup.endpoint_manager.mode == "backup"
+        assert FakePublisher.instances[-1].ingest_base_url.startswith("rtsp://100.64.0.10:8554")
 
         # Revocation drill -> 403 stops all publishers immediately
         revoked["flag"] = True
@@ -552,4 +562,149 @@ async def test_stream_manager_reloads_on_edge_send_fps_change_and_reports_teleme
     assert FakePublisher.instances[0].stopped
     assert len(FakePublisher.instances) == 2
     assert mgr.active_streams_telemetry()["cam_a1"]["send_fps_cap"] == 2
+
+
+def test_sigterm_classified_as_shutdown_not_ingest() -> None:
+    src = LocalCameraSource(source_type="rtsp", url="rtsp://admin:pw@192.168.1.155:554/cam/realmonitor?channel=1&subtype=1")
+    kind = classify_ffmpeg_failure(
+        ["Exiting normally, received signal 15."],
+        source=src,
+        ingest_base_url="srt://100.86.230.91:18890",
+        ever_published_frames=True,
+    )
+    assert kind == "shutdown"
+
+
+@pytest.mark.asyncio
+async def test_request_stop_suppresses_failover_and_respawn(tmp_path: Path) -> None:
+    FakePublisher.instances.clear()
+    cams = {"cam1": LocalCameraSource(source_type="rtsp", url="rtsp://192.168.1.155/s1")}
+    mgr = StreamManager(cams, publisher_cls=FakePublisher)  # type: ignore[arg-type]
+    settings = EdgeSettings(
+        bootstrap_api_url="https://api.example.com",
+        bootstrap_backup_api_url="https://server.tailnet.ts.net",
+        state_file=tmp_path / "state.json",
+        local_cameras_file=tmp_path / "local_cameras.yaml",
+        failover_failure_threshold=3,
+        health_port=0,
+    )
+    sup = EdgeSupervisor(settings, local_cameras=cams, redactor=RedactingFilter(), stream_manager=mgr)
+    sup._init_endpoint_manager(_sample_endpoints(), initial_mode="primary")
+    assert sup.endpoint_manager is not None
+
+    sup.request_stop()
+    sup._on_ingest_failure("cam1", "received signal 15")
+    sup._on_ingest_failure("cam1", "received signal 15")
+    sup._on_ingest_failure("cam1", "received signal 15")
+    assert sup.endpoint_manager.mode == "primary"
+    assert sup.endpoint_manager.consecutive_failures == 0
+    assert sup._pending_migration is None
+
+    # reconcile() must refuse to spawn publishers once shutting down
+    cfg = ServerCameraConfig(cam_id="cam1", stream_path="tenant_a/dev_1/cam1", active=True)
+    await mgr.reconcile([cfg], ingest_url="srt://ingest.example.com:8890", device_token="tok")
+    assert len(FakePublisher.instances) == 0
+
+
+def test_endpoint_manager_probes_immediately_when_starting_in_backup() -> None:
+    now = [1000.0]
+    em = EndpointManager(
+        _sample_endpoints(),
+        failure_threshold=3,
+        probe_interval_sec=300,
+        recovery_successes=2,
+        initial_mode="backup",
+        clock=lambda: now[0],
+    )
+    assert em.mode == "backup"
+    assert em.should_probe_primary() is True
+    assert em.record_primary_probe(True) is None
+    now[0] += 5.0
+    assert em.should_probe_primary() is True
+    back = em.record_primary_probe(True)
+    assert back is not None and back.current == "primary"
+    assert em.mode == "primary" and em.api_mode == "primary"
+
+
+@pytest.mark.asyncio
+async def test_nvr_sync_security_diff_verify_and_fallback() -> None:
+    from edge.nvr_sync import (
+        DahuaNvrClient,
+        default_substream_profile,
+        extract_rtsp_channel,
+        is_local_lan_ip,
+        validate_extra_format_keys,
+    )
+
+    assert is_local_lan_ip("192.168.1.155") is True
+    assert is_local_lan_ip("8.8.8.8") is False
+    assert is_local_lan_ip("nvr.example.com") is False
+
+    assert extract_rtsp_channel("rtsp://u:p@192.168.1.155:554/cam/realmonitor?channel=1&subtype=1") == 0
+    assert extract_rtsp_channel("rtsp://u:p@192.168.1.155:554/cam/realmonitor?channel=7&subtype=1") == 6
+    assert extract_rtsp_channel("rtsp://u:p@192.168.1.155:554/stream") is None
+
+    p5 = default_substream_profile(5)
+    assert (p5.fps, p5.bitrate_kbps, p5.gop) == (5, 512, 10)
+    p12 = default_substream_profile(12)
+    assert (p12.fps, p12.bitrate_kbps, p12.gop) == (12, 768, 24)
+
+    # Reject non-LAN host and MainFormat keys
+    with pytest.raises(ValueError, match="non-LAN"):
+        DahuaNvrClient("8.8.8.8", "u", "p")
+    with pytest.raises(ValueError, match="disallowed"):
+        validate_extra_format_keys(0, {"MainFormat[0].Video.FPS": "5"})
+    with pytest.raises(ValueError, match="disallowed"):
+        validate_extra_format_keys(0, {"Video.resolution": "352x288"})
+
+    state = {
+        "table.Encode[0].MainFormat[0].Video.FPS": "25",
+        "table.Encode[0].ExtraFormat[0].Video.FPS": "15",
+        "table.Encode[0].ExtraFormat[0].Video.BitRate": "1024",
+        "table.Encode[0].ExtraFormat[0].Video.GOP": "30",
+    }
+    write_calls: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.scheme == "https"
+        assert request.url.host == "192.168.1.155"
+        assert request.headers.get("Connection") == "close"
+        action = request.url.params.get("action")
+        if action == "getConfig":
+            body = "\n".join(f"{k}={v}" for k, v in state.items())
+            return httpx.Response(200, text=body)
+        if action == "setConfig":
+            params = dict(request.url.params)
+            params.pop("action", None)
+            write_calls.append(params)
+            for k, v in params.items():
+                assert "ExtraFormat[0]" in k and "MainFormat" not in k
+                state[f"table.{k}"] = v
+            return httpx.Response(200, text="OK")
+        return httpx.Response(404)
+
+    client = DahuaNvrClient("192.168.1.155", "admin", "secret", transport=httpx.MockTransport(handler))
+    res = await client.sync_channel("cam1", 0, p5)
+    assert res.status == "updated" and res.verified is True
+    assert len(write_calls) == 1
+    assert state["table.Encode[0].MainFormat[0].Video.FPS"] == "25"
+    assert state["table.Encode[0].ExtraFormat[0].Video.FPS"] == "5"
+    assert state["table.Encode[0].ExtraFormat[0].Video.BitRate"] == "512"
+    assert state["table.Encode[0].ExtraFormat[0].Video.GOP"] == "10"
+
+    # Second sync skips write (already matches)
+    res2 = await client.sync_channel("cam1", 0, p5)
+    assert res2.status == "unchanged" and res2.verified is True
+    assert len(write_calls) == 1
+
+    # Read-only / 403 fallback returns skipped without raising
+    ro_client = DahuaNvrClient(
+        "192.168.1.155",
+        "viewer",
+        "secret",
+        transport=httpx.MockTransport(lambda req: httpx.Response(403, text="Forbidden")),
+    )
+    res_ro = await ro_client.sync_channel("cam1", 0, p12)
+    assert res_ro.status == "skipped" and res_ro.reason == "HTTP 403"
+
 

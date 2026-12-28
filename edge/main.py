@@ -26,6 +26,7 @@ from edge.config import EdgeSettings, LocalCameraSource, load_local_cameras
 from edge.endpoint_manager import EndpointManager, FailoverTransition
 from edge.health import HealthServer
 from edge.logging_utils import RedactingFilter, configure_logging
+from edge.nvr_sync import sync_camera_substream_from_rtsp
 from edge.sources.onvif_discovery import discover_onvif_cameras
 from edge.state import EndpointEntry, EndpointsConfig, StateStore
 from edge.stream_manager import StreamManager
@@ -84,9 +85,11 @@ class EdgeSupervisor:
         self.endpoint_manager: Optional[EndpointManager] = None
         self._stop_event = asyncio.Event()
         self._wake_event = asyncio.Event()
+        self._shutting_down = False
         self._pending_migration: Optional[FailoverTransition] = None
         self._health_server: Optional[HealthServer] = None
         self._warned_no_server_cameras = False
+        self._nvr_synced_targets: dict[str, tuple[int, Optional[int]]] = {}
 
         # Register known secrets before any logging happens
         self.redactor.add_secrets(
@@ -98,11 +101,16 @@ class EdgeSupervisor:
         )
 
     def request_stop(self) -> None:
+        self._shutting_down = True
+        self._pending_migration = None
+        fn = getattr(self.stream_manager, "begin_shutdown", None)
+        if callable(fn):
+            fn()
         self._stop_event.set()
         self._wake_event.set()
 
     def _on_ingest_failure(self, cam_id: str, reason: str) -> None:
-        if self.endpoint_manager is None:
+        if self._shutting_down or self._stop_event.is_set() or self.endpoint_manager is None:
             return
         transition = self.endpoint_manager.record_failure(f"ingest:{cam_id}: {reason}")
         if transition is not None:
@@ -110,6 +118,8 @@ class EdgeSupervisor:
             self._wake_event.set()
 
     def _on_ingest_success(self, cam_id: str) -> None:
+        if self._shutting_down or self._stop_event.is_set():
+            return
         if self.endpoint_manager is not None:
             self.endpoint_manager.record_success(f"ingest:{cam_id}")
 
@@ -121,6 +131,9 @@ class EdgeSupervisor:
             "device_id": st.device_id,
             "tenant_id": st.tenant_id,
             "active_endpoint": self.endpoint_manager.mode if self.endpoint_manager else st.active_endpoint,
+            "active_api_endpoint": (
+                self.endpoint_manager.api_mode if self.endpoint_manager else st.active_endpoint
+            ),
             "revoked": st.revoked,
             "revoked_reason": st.revoked_reason,
             "uptime_sec": round(time.monotonic() - self.started_at, 1),
@@ -139,9 +152,13 @@ class EdgeSupervisor:
         )
 
     async def _apply_transition(self, transition: FailoverTransition) -> None:
+        if self._shutting_down or self._stop_event.is_set():
+            return
         assert self.endpoint_manager is not None
-        self.store.set_active_endpoint(transition.current)
-        stagger = transition.current == "primary"  # smooth failback, immediate failover
+        self.store.set_active_endpoint(self.endpoint_manager.mode)
+        if not transition.migrate_ingest:
+            return
+        stagger = self.endpoint_manager.mode == "primary"  # smooth failback, immediate failover
         await self.stream_manager.migrate_endpoint(
             self.endpoint_manager.active_ingest_url,
             stagger=stagger,
@@ -226,6 +243,8 @@ class EdgeSupervisor:
 
     async def heartbeat_once(self) -> int:
         """Execute a single heartbeat cycle. Returns sleep interval in seconds."""
+        if self._shutting_down or self._stop_event.is_set():
+            return self.settings.default_heartbeat_interval_sec
         st = self.store.state
         if not st.is_paired or self.endpoint_manager is None or not st.device_token:
             return self.settings.default_heartbeat_interval_sec
@@ -236,7 +255,7 @@ class EdgeSupervisor:
             self._pending_migration = None
             await self._apply_transition(transition)
 
-        # If on backup, periodically probe primary for auto-failback
+        # If on backup, probe primary for auto-failback (immediate on startup when persisted as backup)
         if self.endpoint_manager.should_probe_primary():
             ok = await self.api.probe_health(
                 self.endpoint_manager.primary_api_url,
@@ -268,14 +287,18 @@ class EdgeSupervisor:
             await self.stream_manager.stop_all()
             return self.settings.revoked_backoff_sec
         except ServerUnavailableError as exc:
-            logger.warning("Heartbeat failed on %s: %s", self.endpoint_manager.mode, exc)
-            transition = self.endpoint_manager.record_failure(str(exc))
+            logger.warning("Heartbeat failed on api=%s (ingest=%s): %s", self.endpoint_manager.api_mode, self.endpoint_manager.mode, exc)
+            ingest_ok = False
+            healthy_fn = getattr(self.stream_manager, "has_healthy_ingest", None)
+            if callable(healthy_fn):
+                ingest_ok = bool(healthy_fn())
+            transition = self.endpoint_manager.record_api_failure(str(exc), ingest_healthy=ingest_ok)
             if transition is not None:
                 await self._apply_transition(transition)
-                return 1.0  # send immediate heartbeat on backup path
+                return 1.0  # send immediate heartbeat on backup API path
             return st.heartbeat_interval_sec or self.settings.default_heartbeat_interval_sec
         except EdgeApiError as exc:
-            logger.error("Heartbeat API error on %s: %s", self.endpoint_manager.mode, exc)
+            logger.error("Heartbeat API error on %s: %s", self.endpoint_manager.api_mode, exc)
             return st.heartbeat_interval_sec or self.settings.default_heartbeat_interval_sec
 
         # Heartbeat succeeded
@@ -298,6 +321,31 @@ class EdgeSupervisor:
                         self.redactor.add_secret(secret)
                 except Exception:
                     pass
+
+        if self.settings.nvr_sync_enabled and not self._shutting_down:
+            for cam in resp.cameras:
+                if not cam.active:
+                    continue
+                local_src = self.local_cameras.get(cam.cam_id)
+                rtsp_url = (local_src.url if local_src and local_src.source_type == "rtsp" else None) or (
+                    cam.source_url if cam.source_type == "rtsp" else None
+                )
+                if not rtsp_url:
+                    continue
+                target_fps = cam.edge_send_fps if cam.edge_send_fps is not None else cam.fps_target
+                sig = (target_fps, local_src.bitrate_kbps if local_src else None)
+                if self._nvr_synced_targets.get(cam.cam_id) == sig:
+                    continue
+                result = await sync_camera_substream_from_rtsp(
+                    cam.cam_id,
+                    rtsp_url,
+                    target_fps,
+                    bitrate_kbps=local_src.bitrate_kbps if local_src else None,
+                    port=self.settings.nvr_sync_port,
+                    timeout_sec=self.settings.nvr_sync_timeout_sec,
+                )
+                if result.status in ("unchanged", "skipped") or (result.status == "updated" and result.verified):
+                    self._nvr_synced_targets[cam.cam_id] = sig
 
         await self.stream_manager.reconcile(
             resp.cameras,
@@ -368,6 +416,11 @@ class EdgeSupervisor:
             await self.shutdown()
 
     async def shutdown(self) -> None:
+        self._shutting_down = True
+        self._pending_migration = None
+        fn = getattr(self.stream_manager, "begin_shutdown", None)
+        if callable(fn):
+            fn()
         logger.info("Shutting down rekha-edge supervisor")
         await self.stream_manager.stop_all()
         if self._health_server:
