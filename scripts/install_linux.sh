@@ -68,6 +68,8 @@ Environment=LOCAL_CAMERAS_FILE=${CONFIG_DIR}/local_cameras.yaml
 ExecStart=${INSTALL_DIR}/venv/bin/python -m edge.main --env-file ${CONFIG_DIR}/.env
 Restart=always
 RestartSec=5
+KillMode=mixed
+TimeoutStopSec=15
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=${STATE_DIR}

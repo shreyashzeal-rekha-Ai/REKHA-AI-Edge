@@ -87,6 +87,34 @@ class StreamManager:
         self._last_cameras: list[ServerCameraConfig] = []
         self._last_ingest_url: Optional[str] = None
         self._last_device_token: Optional[str] = None
+        self._shutting_down = False
+
+    def begin_shutdown(self) -> None:
+        """Mark manager and all active publishers as shutting down to suppress false failovers."""
+        self._shutting_down = True
+        for managed in list(self._workers.values()):
+            fn = getattr(managed.worker, "begin_shutdown", None)
+            if callable(fn):
+                fn()
+
+    def has_healthy_ingest(self, max_stale_sec: float = 15.0) -> bool:
+        """Return True if at least one active publisher is currently publishing cleanly."""
+        import time as _time
+
+        now = _time.monotonic()
+        for managed in self._workers.values():
+            worker = managed.worker
+            if isinstance(worker, MotionGatedWorker):
+                m = worker.metrics_dict()
+                if m.get("state") == "publishing":
+                    return True
+                continue
+            metrics = worker.metrics
+            if metrics.state != "publishing":
+                continue
+            if metrics.last_frame_at <= 0.0 or (now - metrics.last_frame_at) <= max_stale_sec:
+                return True
+        return False
 
     def _make_publisher(
         self,
@@ -152,6 +180,9 @@ class StreamManager:
     ) -> None:
         """Start/stop/reload workers so running set matches desired server cameras."""
         async with self._lock:
+            if self._shutting_down:
+                logger.debug("Skipping stream reconcile during shutdown")
+                return
             self._last_cameras = list(cameras)
             self._last_ingest_url = ingest_url
             self._last_device_token = device_token
@@ -172,6 +203,9 @@ class StreamManager:
 
             migrated_any = False
             for cfg in cameras:
+                if self._shutting_down:
+                    logger.debug("Aborting stream reconcile loop during shutdown")
+                    return
                 if not cfg.active:
                     self._inactive_ids.add(cfg.cam_id)
                     if cfg.cam_id in self._workers:
@@ -214,6 +248,8 @@ class StreamManager:
                 if existing:
                     if stagger_sec > 0 and migrated_any:
                         await asyncio.sleep(stagger_sec)
+                        if self._shutting_down:
+                            return
                     logger.info(
                         "[%s] Reloading publisher (config_version=%d, mode=%s, fps=%d, edge_send_fps=%s)",
                         cfg.cam_id,
@@ -223,6 +259,8 @@ class StreamManager:
                         cfg.edge_send_fps,
                     )
                     await existing.worker.stop()
+                    if self._shutting_down:
+                        return
                     migrated_any = True
 
                 worker = self._build_worker(cfg.cam_id, source, cfg, ingest_url, device_token)
@@ -240,6 +278,9 @@ class StreamManager:
         stagger: bool = False,
     ) -> None:
         """Restart running camera workers onto a new ingest endpoint."""
+        if self._shutting_down:
+            logger.debug("Skipping endpoint migration during shutdown")
+            return
         await self.reconcile(
             self._last_cameras,
             ingest_url=new_ingest_url,
@@ -250,6 +291,10 @@ class StreamManager:
     async def _stop_all_locked(self) -> None:
         if not self._workers:
             return
+        for managed in self._workers.values():
+            fn = getattr(managed.worker, "begin_shutdown", None)
+            if callable(fn):
+                fn()
         await asyncio.gather(
             *(managed.worker.stop() for managed in self._workers.values()),
             return_exceptions=True,

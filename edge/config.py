@@ -66,6 +66,11 @@ class EdgeSettings(BaseSettings):
     health_host: str = Field(default="127.0.0.1")
     health_port: int = Field(default=9108, ge=0, le=65535)
 
+    # Optional CP Plus / Dahua NVR Sub-Stream CGI auto-sync (strictly ExtraFormat[0])
+    nvr_sync_enabled: bool = Field(default=False)
+    nvr_sync_port: int = Field(default=443, ge=1, le=65535)
+    nvr_sync_timeout_sec: float = Field(default=5.0, ge=1.0, le=30.0)
+
     # Hardware / logging metadata
     log_level: str = Field(default="INFO")
     log_file: Optional[str] = Field(default=None)
