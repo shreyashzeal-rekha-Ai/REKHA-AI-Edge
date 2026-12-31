@@ -71,6 +71,14 @@ class EdgeSettings(BaseSettings):
     nvr_sync_port: int = Field(default=443, ge=1, le=65535)
     nvr_sync_timeout_sec: float = Field(default=5.0, ge=1.0, le=30.0)
 
+    # Optional CP Plus / Dahua NVR clock verification, CGI time sync, and NTP config
+    nvr_time_sync_enabled: bool = Field(default=False)
+    nvr_time_sync_interval_sec: int = Field(default=900, ge=60, le=86400)
+    nvr_time_max_drift_sec: float = Field(default=5.0, ge=1.0, le=300.0)
+    nvr_time_configure_ntp: bool = Field(default=True)
+    nvr_time_ntp_server_ip: Optional[str] = Field(default=None)
+    nvr_time_require_edge_ntp_sync: bool = Field(default=True)
+
     # Hardware / logging metadata
     log_level: str = Field(default="INFO")
     log_file: Optional[str] = Field(default=None)

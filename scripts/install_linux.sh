@@ -19,8 +19,12 @@ echo "==> Installing system packages (python3-venv, ffmpeg, chrony, v4l-utils)..
 apt-get update -qq
 apt-get install -y --no-install-recommends python3 python3-venv python3-pip ffmpeg chrony v4l-utils ca-certificates
 
-# Enable clock sync (critical for TLS & Tailscale)
-systemctl enable --now chrony || true
+# Enable clock sync (critical for TLS & Tailscale) and allow LAN NVRs to sync via NTP
+if [[ -f "${SCRIPT_DIR}/scripts/setup_chrony_ntp_server.sh" ]]; then
+  bash "${SCRIPT_DIR}/scripts/setup_chrony_ntp_server.sh" || true
+else
+  systemctl enable --now chrony || true
+fi
 
 # Create dedicated unprivileged user with video group for optional USB/V4L2 devices
 if ! id "${SERVICE_USER}" >/dev/null 2>&1; then

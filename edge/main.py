@@ -15,6 +15,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from edge.api_client import (
     DeviceRevokedError,
@@ -26,7 +27,12 @@ from edge.config import EdgeSettings, LocalCameraSource, load_local_cameras
 from edge.endpoint_manager import EndpointManager, FailoverTransition
 from edge.health import HealthServer
 from edge.logging_utils import RedactingFilter, configure_logging
-from edge.nvr_sync import sync_camera_substream_from_rtsp
+from edge.nvr_sync import (
+    NvrTimeSyncResult,
+    is_local_lan_ip,
+    sync_camera_substream_from_rtsp,
+    sync_nvr_time_from_rtsp,
+)
 from edge.sources.onvif_discovery import discover_onvif_cameras
 from edge.state import EndpointEntry, EndpointsConfig, StateStore
 from edge.stream_manager import StreamManager
@@ -90,6 +96,8 @@ class EdgeSupervisor:
         self._health_server: Optional[HealthServer] = None
         self._warned_no_server_cameras = False
         self._nvr_synced_targets: dict[str, tuple[int, Optional[int]]] = {}
+        self._nvr_time_last_checked: dict[str, float] = {}
+        self._nvr_time_status: dict[str, NvrTimeSyncResult] = {}
 
         # Register known secrets before any logging happens
         self.redactor.add_secrets(
@@ -346,6 +354,37 @@ class EdgeSupervisor:
                 )
                 if result.status in ("unchanged", "skipped") or (result.status == "updated" and result.verified):
                     self._nvr_synced_targets[cam.cam_id] = sig
+
+        if self.settings.nvr_time_sync_enabled and not self._shutting_down:
+            now_mono = time.monotonic()
+            seen_hosts: set[str] = set()
+            for cam in resp.cameras:
+                if not cam.active:
+                    continue
+                local_src = self.local_cameras.get(cam.cam_id)
+                rtsp_url = (local_src.url if local_src and local_src.source_type == "rtsp" else None) or (
+                    cam.source_url if cam.source_type == "rtsp" else None
+                )
+                if not rtsp_url:
+                    continue
+                host = urlparse(rtsp_url).hostname or ""
+                if not host or host in seen_hosts or not is_local_lan_ip(host):
+                    continue
+                seen_hosts.add(host)
+                last_checked = self._nvr_time_last_checked.get(host)
+                if last_checked is not None and (now_mono - last_checked) < self.settings.nvr_time_sync_interval_sec:
+                    continue
+                time_res = await sync_nvr_time_from_rtsp(
+                    rtsp_url,
+                    port=self.settings.nvr_sync_port,
+                    timeout_sec=self.settings.nvr_sync_timeout_sec,
+                    max_drift_sec=self.settings.nvr_time_max_drift_sec,
+                    configure_ntp=self.settings.nvr_time_configure_ntp,
+                    ntp_server_ip=self.settings.nvr_time_ntp_server_ip,
+                    require_edge_ntp_sync=self.settings.nvr_time_require_edge_ntp_sync,
+                )
+                self._nvr_time_last_checked[host] = time.monotonic()
+                self._nvr_time_status[host] = time_res
 
         await self.stream_manager.reconcile(
             resp.cameras,

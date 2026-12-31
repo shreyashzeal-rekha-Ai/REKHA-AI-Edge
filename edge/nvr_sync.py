@@ -12,10 +12,13 @@ Security & safety invariants:
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
+import socket
 from dataclasses import dataclass, field
-from typing import Any, Literal, Optional
+from datetime import datetime
+from typing import Any, Awaitable, Callable, Literal, Optional
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -31,8 +34,10 @@ ALLOWED_EXTRA_KEYS = frozenset(
         "Video.BitRateControl",
     }
 )
+ALLOWED_NTP_KEYS = frozenset({"Enable", "Address", "Port", "UpdatePeriod"})
 
 SyncStatus = Literal["unchanged", "updated", "skipped", "error"]
+TimeSyncStatus = Literal["ok", "corrected", "skipped", "error"]
 
 
 @dataclass(frozen=True)
@@ -74,6 +79,18 @@ class NvrSyncResult:
     status: SyncStatus
     verified: bool = False
     changed: dict[str, tuple[Optional[str], str]] = field(default_factory=dict)
+    reason: str = ""
+
+
+@dataclass
+class NvrTimeSyncResult:
+    """Structured outcome for NVR clock verification, CGI time sync, and NTP setup."""
+
+    host: str
+    status: TimeSyncStatus
+    drift_sec: Optional[float] = None
+    verified: bool = False
+    ntp_configured: Optional[bool] = None
     reason: str = ""
 
 
@@ -147,6 +164,74 @@ def validate_extra_format_keys(channel_index: int, updates: dict[str, str]) -> d
             raise ValueError(f"Rejected disallowed NVR CGI key: {key!r}")
         validated[f"Encode[{channel_index}].ExtraFormat[0].{key}"] = str(val)
     return validated
+
+
+def validate_ntp_keys(updates: dict[str, str]) -> dict[str, str]:
+    """Validate strictly that every NTP write key is in ALLOWED_NTP_KEYS."""
+    validated: dict[str, str] = {}
+    for key, val in updates.items():
+        if key not in ALLOWED_NTP_KEYS:
+            raise ValueError(f"Rejected disallowed NVR NTP CGI key: {key!r}")
+        validated[f"NTP.{key}"] = str(val)
+    return validated
+
+
+def parse_dahua_time(body: str) -> Optional[datetime]:
+    """Parse Dahua/CP Plus ``result=YYYY-MM-DD HH:MM:SS`` or bare timestamp text."""
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "=" in line:
+            key, val = line.split("=", 1)
+            if key.strip().lower() not in ("result", "time"):
+                continue
+            candidate = val.strip()
+        else:
+            candidate = line
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+            try:
+                return datetime.strptime(candidate, fmt)
+            except ValueError:
+                continue
+    return None
+
+
+def detect_local_ip_for_host(target_host: str, port: int = 123) -> Optional[str]:
+    """Determine the local LAN IPv4 address used to reach ``target_host`` without sending packets."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((target_host, port))
+            local_ip = sock.getsockname()[0]
+        if is_local_lan_ip(local_ip):
+            return local_ip
+    except OSError:
+        return None
+    return None
+
+
+async def is_edge_clock_synchronized() -> bool:
+    """Return True if the host OS reports its clock is NTP-synchronized."""
+    for cmd, expected in (
+        (("timedatectl", "show", "-p", "NTPSynchronized", "--value"), "yes"),
+        (("chronyc", "tracking"), "leap status     : normal"),
+    ):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        except (FileNotFoundError, asyncio.TimeoutError, OSError):
+            continue
+        if proc.returncode == 0:
+            text = stdout.decode("utf-8", errors="ignore").strip().lower()
+            if expected in text:
+                return True
+            if cmd[0] == "timedatectl":
+                return text == "yes"
+    return False
 
 
 class DahuaNvrClient:
@@ -367,6 +452,223 @@ class DahuaNvrClient:
             reason="ok" if verified else f"mismatch:{','.join(mismatches)}",
         )
 
+    async def get_current_time(self) -> datetime:
+        """Read current NVR system time via ``/cgi-bin/global.cgi?action=getCurrentTime``."""
+        async with self._make_client() as client:
+            resp = await client.get(
+                "/cgi-bin/global.cgi",
+                params={"action": "getCurrentTime"},
+            )
+            resp.raise_for_status()
+            parsed = parse_dahua_time(resp.text)
+            if parsed is None:
+                raise ValueError(f"Unrecognized NVR getCurrentTime response: {resp.text.strip()[:80]!r}")
+            return parsed
+
+    async def set_current_time(self, target_time: datetime) -> str:
+        """Set NVR system time via ``/cgi-bin/global.cgi?action=setCurrentTime``."""
+        async with self._make_client() as client:
+            resp = await client.get(
+                "/cgi-bin/global.cgi",
+                params={
+                    "action": "setCurrentTime",
+                    "time": target_time.strftime("%Y-%m-%d %H:%M:%S"),
+                },
+            )
+            resp.raise_for_status()
+            return resp.text.strip()
+
+    async def get_ntp_config(self) -> dict[str, str]:
+        """Read NVR NTP configuration via ``/cgi-bin/configManager.cgi?action=getConfig&name=NTP``."""
+        async with self._make_client() as client:
+            resp = await client.get(
+                "/cgi-bin/configManager.cgi",
+                params={"action": "getConfig", "name": "NTP"},
+            )
+            resp.raise_for_status()
+            return parse_dahua_config(resp.text)
+
+    async def set_ntp_config(self, updates: dict[str, str]) -> str:
+        """Apply allowlisted ``NTP.*`` settings via ``setConfig``."""
+        params: dict[str, str] = {"action": "setConfig"}
+        params.update(validate_ntp_keys(updates))
+        async with self._make_client() as client:
+            resp = await client.get("/cgi-bin/configManager.cgi", params=params)
+            resp.raise_for_status()
+            return resp.text.strip()
+
+    async def ensure_ntp_server(
+        self,
+        ntp_server_ip: str,
+        *,
+        ntp_port: int = 123,
+        update_period_min: int = 10,
+    ) -> bool:
+        """Ensure NVR NTP client is enabled and pointed at ``ntp_server_ip`` (diff-before-write + verify)."""
+        if not is_local_lan_ip(ntp_server_ip):
+            raise ValueError(f"NTP server IP must be a private/LAN IP, got {ntp_server_ip!r}")
+        current = await self.get_ntp_config()
+        if not any(k.startswith("table.NTP.") or k.startswith("NTP.") for k in current):
+            return False
+
+        def _get(key: str) -> Optional[str]:
+            return current.get(f"table.NTP.{key}", current.get(f"NTP.{key}"))
+
+        desired = {
+            "Enable": "true",
+            "Address": ntp_server_ip.strip(),
+            "Port": str(ntp_port),
+        }
+        if _get("UpdatePeriod") is not None:
+            desired["UpdatePeriod"] = str(update_period_min)
+
+        diff: dict[str, str] = {}
+        for key, want in desired.items():
+            cur = _get(key)
+            if cur is None or cur.lower() != want.lower():
+                diff[key] = want
+
+        if not diff:
+            return True
+
+        reply = await self.set_ntp_config(diff)
+        if reply.upper() != "OK":
+            logger.warning("NVR %s NTP setConfig returned unexpected reply %r", self.host, reply[:60])
+            return False
+
+        after = await self.get_ntp_config()
+        verified = all(
+            (after.get(f"table.NTP.{k}", after.get(f"NTP.{k}")) or "").lower() == v.lower()
+            for k, v in desired.items()
+        )
+        if verified:
+            logger.info("NVR %s NTP configured & verified -> %s:%d", self.host, ntp_server_ip, ntp_port)
+        else:
+            logger.warning("NVR %s NTP verification mismatch after setConfig", self.host)
+        return verified
+
+    async def sync_and_verify_time(
+        self,
+        *,
+        max_drift_sec: float = 5.0,
+        configure_ntp: bool = True,
+        ntp_server_ip: Optional[str] = None,
+        require_edge_ntp_sync: bool = True,
+        now_fn: Callable[[], datetime] = datetime.now,
+        edge_synced_fn: Callable[[], Awaitable[bool]] = is_edge_clock_synchronized,
+    ) -> NvrTimeSyncResult:
+        """Verify NVR clock against Edge local time; optionally configure NVR NTP and correct drift > max_drift_sec."""
+        if require_edge_ntp_sync and not await edge_synced_fn():
+            logger.warning("Edge OS clock is not NTP-synchronized; skipping NVR %s time sync", self.host)
+            return NvrTimeSyncResult(self.host, "skipped", reason="edge_clock_unsynced")
+
+        ntp_configured: Optional[bool] = None
+        if configure_ntp:
+            target_ntp_ip = ntp_server_ip or detect_local_ip_for_host(self.host)
+            if target_ntp_ip:
+                try:
+                    ntp_configured = await self.ensure_ntp_server(target_ntp_ip)
+                except (httpx.HTTPError, OSError, ValueError) as exc:
+                    logger.warning("NVR %s NTP config check failed (%s); continuing with CGI time check", self.host, exc)
+                    ntp_configured = False
+
+        try:
+            nvr_dt = await self.get_current_time()
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            logger.warning("NVR %s getCurrentTime failed (HTTP %d); skipping", self.host, code)
+            return NvrTimeSyncResult(self.host, "skipped", ntp_configured=ntp_configured, reason=f"HTTP {code}")
+        except (httpx.HTTPError, OSError, ValueError) as exc:
+            logger.warning("NVR %s getCurrentTime failed (%s)", self.host, exc)
+            return NvrTimeSyncResult(self.host, "error", ntp_configured=ntp_configured, reason=type(exc).__name__)
+
+        edge_dt = now_fn().replace(tzinfo=None)
+        drift_sec = abs((nvr_dt - edge_dt).total_seconds())
+        if drift_sec <= max_drift_sec:
+            logger.debug("NVR %s clock verified OK (drift=%.2fs)", self.host, drift_sec)
+            return NvrTimeSyncResult(
+                self.host,
+                "ok",
+                drift_sec=round(drift_sec, 2),
+                verified=True,
+                ntp_configured=ntp_configured,
+                reason="within_tolerance",
+            )
+
+        logger.warning(
+            "NVR %s clock drift %.2fs exceeds %.2fs (nvr=%s, edge=%s); updating via CGI",
+            self.host,
+            drift_sec,
+            max_drift_sec,
+            nvr_dt.isoformat(sep=" "),
+            edge_dt.isoformat(sep=" "),
+        )
+        try:
+            reply = await self.set_current_time(now_fn().replace(tzinfo=None))
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            return NvrTimeSyncResult(
+                self.host,
+                "skipped" if code in (401, 403, 404) else "error",
+                drift_sec=round(drift_sec, 2),
+                ntp_configured=ntp_configured,
+                reason=f"setCurrentTime HTTP {code}",
+            )
+        except (httpx.HTTPError, OSError) as exc:
+            return NvrTimeSyncResult(
+                self.host,
+                "error",
+                drift_sec=round(drift_sec, 2),
+                ntp_configured=ntp_configured,
+                reason=f"setCurrentTime {type(exc).__name__}",
+            )
+
+        if reply.upper() != "OK":
+            return NvrTimeSyncResult(
+                self.host,
+                "error",
+                drift_sec=round(drift_sec, 2),
+                ntp_configured=ntp_configured,
+                reason=f"unexpected_reply:{reply[:40]}",
+            )
+
+        # Read-after-write verification
+        try:
+            after_dt = await self.get_current_time()
+        except (httpx.HTTPError, OSError, ValueError) as exc:
+            return NvrTimeSyncResult(
+                self.host,
+                "corrected",
+                drift_sec=round(drift_sec, 2),
+                verified=False,
+                ntp_configured=ntp_configured,
+                reason=f"verify_failed:{type(exc).__name__}",
+            )
+
+        after_drift = abs((after_dt - now_fn().replace(tzinfo=None)).total_seconds())
+        verified = after_drift <= max_drift_sec
+        if verified:
+            logger.info(
+                "NVR %s clock corrected & verified (before=%.2fs, after=%.2fs)",
+                self.host,
+                drift_sec,
+                after_drift,
+            )
+        else:
+            logger.warning(
+                "NVR %s clock verification mismatch after setCurrentTime (drift=%.2fs)",
+                self.host,
+                after_drift,
+            )
+        return NvrTimeSyncResult(
+            self.host,
+            "corrected",
+            drift_sec=round(after_drift, 2),
+            verified=verified,
+            ntp_configured=ntp_configured,
+            reason="ok" if verified else f"drift_after_set:{after_drift:.2f}s",
+        )
+
 
 async def sync_camera_substream_from_rtsp(
     cam_id: str,
@@ -402,3 +704,42 @@ async def sync_camera_substream_from_rtsp(
     )
     profile = default_substream_profile(target_fps, bitrate_kbps=bitrate_kbps)
     return await client.sync_channel(cam_id, channel_index, profile)
+
+
+async def sync_nvr_time_from_rtsp(
+    rtsp_url: str,
+    *,
+    port: int = 443,
+    timeout_sec: float = 5.0,
+    max_drift_sec: float = 5.0,
+    configure_ntp: bool = True,
+    ntp_server_ip: Optional[str] = None,
+    require_edge_ntp_sync: bool = True,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+    now_fn: Callable[[], datetime] = datetime.now,
+    edge_synced_fn: Callable[[], Awaitable[bool]] = is_edge_clock_synchronized,
+) -> NvrTimeSyncResult:
+    """Extract LAN host & Digest credentials from an RTSP URL, then verify/sync NVR clock & NTP."""
+    parsed = urlparse(rtsp_url)
+    host = parsed.hostname or ""
+    if not is_local_lan_ip(host):
+        return NvrTimeSyncResult(host, "skipped", reason="non_lan_host")
+    if not parsed.username or not parsed.password:
+        return NvrTimeSyncResult(host, "skipped", reason="missing_credentials")
+
+    client = DahuaNvrClient(
+        host=host,
+        username=parsed.username,
+        password=parsed.password,
+        port=port,
+        timeout_sec=timeout_sec,
+        transport=transport,
+    )
+    return await client.sync_and_verify_time(
+        max_drift_sec=max_drift_sec,
+        configure_ntp=configure_ntp,
+        ntp_server_ip=ntp_server_ip,
+        require_edge_ntp_sync=require_edge_ntp_sync,
+        now_fn=now_fn,
+        edge_synced_fn=edge_synced_fn,
+    )
