@@ -19,7 +19,7 @@ import socket
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Literal, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
@@ -696,8 +696,8 @@ async def sync_camera_substream_from_rtsp(
 
     client = DahuaNvrClient(
         host=host,
-        username=parsed.username,
-        password=parsed.password,
+        username=unquote(parsed.username),
+        password=unquote(parsed.password),
         port=port,
         timeout_sec=timeout_sec,
         transport=transport,
@@ -729,8 +729,8 @@ async def sync_nvr_time_from_rtsp(
 
     client = DahuaNvrClient(
         host=host,
-        username=parsed.username,
-        password=parsed.password,
+        username=unquote(parsed.username),
+        password=unquote(parsed.password),
         port=port,
         timeout_sec=timeout_sec,
         transport=transport,

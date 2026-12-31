@@ -140,3 +140,26 @@ async def test_sync_nvr_time_skips_non_lan_and_missing_creds() -> None:
     res_nocreds = await sync_nvr_time_from_rtsp("rtsp://192.168.1.108:554/stream")
     assert res_nocreds.status == "skipped"
     assert res_nocreds.reason == "missing_credentials"
+
+
+@pytest.mark.asyncio
+async def test_sync_nvr_time_decodes_percent_encoded_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, str] = {}
+
+    class _FakeClient:
+        def __init__(self, host: str, username: str, password: str, **_: object) -> None:
+            captured["host"] = host
+            captured["username"] = username
+            captured["password"] = password
+
+        async def sync_and_verify_time(self, **_: object) -> object:
+            from edge.nvr_sync import NvrTimeSyncResult
+
+            return NvrTimeSyncResult(captured["host"], "ok", drift_sec=0.0, verified=True)
+
+    monkeypatch.setattr("edge.nvr_sync.DahuaNvrClient", _FakeClient)
+    res = await sync_nvr_time_from_rtsp(
+        "rtsp://admin:Ivs%402026@192.168.1.155:554/cam/realmonitor?channel=2&subtype=1"
+    )
+    assert res.status == "ok"
+    assert captured == {"host": "192.168.1.155", "username": "admin", "password": "Ivs@2026"}
