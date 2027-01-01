@@ -345,6 +345,7 @@ async def test_supervisor_pair_heartbeat_failover_and_revocation(tmp_path: Path)
         failover_failure_threshold=3,
         primary_probe_interval_sec=5,
         primary_recovery_successes=2,
+        failover_startup_grace_sec=0.0,
         migrate_stagger_sec=0.0,
         health_port=0,
     )
@@ -750,6 +751,29 @@ async def test_stream_resolution_presets_and_reconcile() -> None:
     await mgr.reconcile([cfg_580], ingest_url="srt://ingest.example.com:8890", device_token="tok")
     assert len(FakePublisher.instances) == 2
     assert FakePublisher.instances[0].stopped is True
+
+
+def test_endpoint_manager_startup_grace_window() -> None:
+    now = [100.0]
+    em = EndpointManager(
+        _sample_endpoints(),
+        failure_threshold=3,
+        startup_grace_sec=15.0,
+        clock=lambda: now[0],
+    )
+    # Burst failures during startup grace window must not trigger failover
+    for _ in range(5):
+        assert em.record_failure("startup burst") is None
+    assert em.mode == "primary"
+    assert em.consecutive_failures == 0
+
+    # Once past startup_grace_sec, normal threshold applies
+    now[0] += 16.0
+    assert em.record_failure("real failure 1") is None
+    assert em.record_failure("real failure 2") is None
+    tr = em.record_failure("real failure 3")
+    assert tr is not None and tr.current == "backup"
+
 
 
 

@@ -52,6 +52,7 @@ class EdgeSettings(BaseSettings):
     failover_failure_threshold: int = Field(default=3, ge=1, le=20)
     primary_probe_interval_sec: int = Field(default=300, ge=5, le=3600)
     primary_recovery_successes: int = Field(default=2, ge=1, le=10)
+    failover_startup_grace_sec: float = Field(default=15.0, ge=0.0, le=120.0)
     request_timeout_sec: float = Field(default=10.0, ge=1.0, le=120.0)
     primary_probe_timeout_sec: float = Field(default=5.0, ge=1.0, le=30.0)
 

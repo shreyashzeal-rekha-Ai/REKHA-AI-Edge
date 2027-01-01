@@ -41,6 +41,7 @@ class EndpointManager:
         recovery_successes: int = 2,
         initial_mode: EndpointMode = "primary",
         preferred_primary_protocol: Literal["srt", "rtsps"] = "srt",
+        startup_grace_sec: float = 0.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._endpoints = endpoints
@@ -48,7 +49,9 @@ class EndpointManager:
         self.probe_interval_sec = max(1, probe_interval_sec)
         self.recovery_successes = max(1, recovery_successes)
         self.preferred_primary_protocol = preferred_primary_protocol
+        self.startup_grace_sec = max(0.0, float(startup_grace_sec))
         self._clock = clock
+        self._started_at = clock()
 
         effective_initial: EndpointMode = (
             initial_mode if (initial_mode == "primary" or endpoints.backup) else "primary"
@@ -155,6 +158,9 @@ class EndpointManager:
     def record_failure(self, reason: str = "error") -> Optional[FailoverTransition]:
         """Record an ingest/media path failure (or combined failure)."""
         if self._mode != "primary":
+            return None
+        if self.startup_grace_sec > 0.0 and (self._clock() - self._started_at) < self.startup_grace_sec:
+            logger.info("Ignoring primary failure during startup grace window (%s)", reason)
             return None
         self._consecutive_primary_failures += 1
         logger.warning(

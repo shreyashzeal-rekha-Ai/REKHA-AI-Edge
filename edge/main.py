@@ -157,6 +157,7 @@ class EdgeSupervisor:
             recovery_successes=self.settings.primary_recovery_successes,
             initial_mode=mode,
             preferred_primary_protocol=self.settings.preferred_primary_protocol,
+            startup_grace_sec=self.settings.failover_startup_grace_sec,
         )
 
     async def _apply_transition(self, transition: FailoverTransition) -> None:
