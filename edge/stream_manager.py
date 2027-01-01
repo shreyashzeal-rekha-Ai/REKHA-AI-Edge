@@ -25,12 +25,14 @@ class _ManagedWorker:
 
 def _camera_signature(cfg: ServerCameraConfig, ingest_url: str, device_token: str) -> tuple[Any, ...]:
     src_hash = hashlib.sha256((cfg.source_url or "").encode("utf-8")).hexdigest()[:16] if cfg.source_url else ""
+    res_key = cfg.stream_resolution or (cfg.zones_json or {}).get("stream_resolution") or "native"
     return (
         cfg.stream_path,
         cfg.config_version,
         cfg.mode,
         cfg.fps_target,
         cfg.edge_send_fps,
+        res_key,
         cfg.active,
         src_hash,
         ingest_url,

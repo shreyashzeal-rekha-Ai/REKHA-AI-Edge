@@ -708,3 +708,48 @@ async def test_nvr_sync_security_diff_verify_and_fallback() -> None:
     assert res_ro.status == "skipped" and res_ro.reason == "HTTP 403"
 
 
+@pytest.mark.asyncio
+async def test_stream_resolution_presets_and_reconcile() -> None:
+    rtsp_src = LocalCameraSource(
+        source_type="rtsp",
+        url="rtsp://user:pass@192.168.1.20:554/stream1",
+        transport="tcp",
+        prefer_copy=True,
+    )
+    ingest_url, fmt = build_ingest_url(
+        "srt://ingest.example.com:8890",
+        "tenant_a/dev_1/cam_a1",
+        "rkd_tok123",
+    )
+
+    # 1. Native or incoming <= target keeps -c:v copy (no wasted transcoding)
+    cfg_720 = ServerCameraConfig(
+        cam_id="cam_a1", stream_path="tenant_a/dev_1/cam_a1", fps_target=5, stream_resolution="720p"
+    )
+    cmd_same = build_ffmpeg_command(rtsp_src, cfg_720, ingest_url, fmt, source_height=720)
+    assert "-c:v" in cmd_same and cmd_same[cmd_same.index("-c:v") + 1] == "copy"
+
+    # 2. 1080p incoming with 720p target downscales to 720
+    cmd_down_720 = build_ffmpeg_command(rtsp_src, cfg_720, ingest_url, fmt, source_height=1080)
+    assert "scale=-2:720" in " ".join(cmd_down_720)
+    assert "copy" not in cmd_down_720
+
+    # 3. 1080p incoming with 580p target downscales to 576
+    cfg_580 = ServerCameraConfig(
+        cam_id="cam_a1", stream_path="tenant_a/dev_1/cam_a1", fps_target=5, stream_resolution="580p"
+    )
+    cmd_down_580 = build_ffmpeg_command(rtsp_src, cfg_580, ingest_url, fmt, source_height=1080)
+    assert "scale=-2:576" in " ".join(cmd_down_580)
+
+    # 4. StreamManager reloads worker when stream_resolution changes
+    FakePublisher.instances.clear()
+    cams = {"cam_a1": LocalCameraSource(source_type="rtsp", url="rtsp://192.168.1.20/s1")}
+    mgr = StreamManager(cams, publisher_cls=FakePublisher)  # type: ignore[arg-type]
+    await mgr.reconcile([cfg_720], ingest_url="srt://ingest.example.com:8890", device_token="tok")
+    assert len(FakePublisher.instances) == 1
+    await mgr.reconcile([cfg_580], ingest_url="srt://ingest.example.com:8890", device_token="tok")
+    assert len(FakePublisher.instances) == 2
+    assert FakePublisher.instances[0].stopped is True
+
+
+

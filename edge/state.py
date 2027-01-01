@@ -10,7 +10,7 @@ import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -38,6 +38,7 @@ class ServerCameraConfig(BaseModel):
     mode: str = Field(default="relay")
     enabled_features: list[str] = Field(default_factory=list)
     zones_json: dict[str, Any] = Field(default_factory=dict)
+    stream_resolution: Optional[Literal["580p", "720p", "1080p", "native"]] = None
     active: bool = True
     config_version: int = 1
 

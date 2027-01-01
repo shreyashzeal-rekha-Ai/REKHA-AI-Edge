@@ -24,8 +24,22 @@ _PROGRESS_FRAME_RE = re.compile(r"\bframe=\s*(\d+)")
 _PROGRESS_TIME_RE = re.compile(r"\btime=\s*(\d+):(\d+):([\d.]+)")
 _PROGRESS_SIZE_RE = re.compile(r"\bsize=\s*([\d.]+)\s*kB", re.IGNORECASE)
 
-_BACKOFF_SCHEDULE = (2.0, 5.0, 10.0, 30.0, 60.0)
+_BACKOFF_SCHEDULE = (2.0, 4.0, 6.0, 8.0, 10.0)
 _STABLE_RESET_SEC = 30.0
+
+RESOLUTION_PRESETS: dict[str, tuple[int, int]] = {
+    "580p": (1024, 576),
+    "720p": (1280, 720),
+    "1080p": (1920, 1080),
+}
+
+
+def resolve_target_resolution(camera_cfg: ServerCameraConfig) -> Optional[tuple[int, int]]:
+    """Return (width, height) for the configured stream_resolution preset, or None for native."""
+    raw = camera_cfg.stream_resolution or (camera_cfg.zones_json or {}).get("stream_resolution")
+    if not raw or str(raw).lower() == "native":
+        return None
+    return RESOLUTION_PRESETS.get(str(raw).lower())
 
 _INGEST_ERROR_MARKERS = (
     "connection refused",
@@ -127,6 +141,7 @@ def build_ffmpeg_command(
     available_encoders: Optional[list[str]] = None,
     hw_class: str = "",
     allow_transcode: bool = True,
+    source_height: Optional[int] = None,
 ) -> list[str]:
     """Build safe argv list (never shell=True) for outbound video publishing."""
     cmd: list[str] = [ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "info"]
@@ -135,6 +150,14 @@ def build_ffmpeg_command(
     send_fps_cap = int(camera_cfg.edge_send_fps) if camera_cfg.edge_send_fps is not None else None
     if send_fps_cap is not None:
         send_fps_cap = max(1, send_fps_cap)
+
+    target_res = resolve_target_resolution(camera_cfg)
+    target_height = target_res[1] if target_res else None
+    needs_downscale = (
+        target_height is not None
+        and source_height is not None
+        and source_height > target_height
+    )
 
     # Input arguments
     if source.source_type == "rtsp":
@@ -150,11 +173,13 @@ def build_ffmpeg_command(
             usb_fps = min(source.fps, send_fps_cap) if source.fps else send_fps_cap
         else:
             usb_fps = source.fps or camera_cfg.fps_target
+        usb_w = target_res[0] if target_res else source.width
+        usb_h = target_res[1] if target_res else source.height
         cmd.extend(
             build_usb_input_args(
                 source.device,
-                width=source.width,
-                height=source.height,
+                width=usb_w,
+                height=usb_h,
                 fps=usb_fps,
             )
         )
@@ -176,12 +201,14 @@ def build_ffmpeg_command(
         and source.source_type in {"rtsp", "file"}
         and source.bitrate_kbps is None
         and send_fps_cap is None
+        and not needs_downscale
     )
-    if send_fps_cap is not None and not allow_transcode and source.source_type in {"rtsp", "file"}:
+    if (send_fps_cap is not None or needs_downscale) and not allow_transcode and source.source_type in {"rtsp", "file"}:
         logger.warning(
-            "[%s] edge_send_fps=%d requested, but allow_transcode=False; falling back to stream copy",
+            "[%s] Transcode requested (edge_send_fps=%s, downscale=%s), but allow_transcode=False; falling back to stream copy",
             camera_cfg.cam_id,
             send_fps_cap,
+            needs_downscale,
         )
     if can_copy or not allow_transcode:
         cmd.extend(["-c:v", "copy"])
@@ -189,13 +216,19 @@ def build_ffmpeg_command(
         encoder = select_video_encoder(hw_encoder, available_encoders or [], hw_class=hw_class)
         fps = max(1, send_fps_cap if send_fps_cap is not None else camera_cfg.fps_target)
         gop = fps * 2
+        vf_parts: list[str] = []
+        if send_fps_cap is not None:
+            vf_parts.append(f"fps={fps}")
+        if needs_downscale and target_height is not None:
+            vf_parts.append(f"scale=-2:{target_height}")
+
         if encoder == "h264_vaapi":
-            vf = f"fps={fps},format=nv12,hwupload" if send_fps_cap is not None else "format=nv12,hwupload"
-            cmd.extend(["-vaapi_device", "/dev/dri/renderD128", "-vf", vf])
+            vf_parts.extend(["format=nv12", "hwupload"])
+            cmd.extend(["-vaapi_device", "/dev/dri/renderD128", "-vf", ",".join(vf_parts)])
             cmd.extend(["-c:v", encoder, "-r", str(fps), "-g", str(gop)])
         else:
-            if send_fps_cap is not None:
-                cmd.extend(["-vf", f"fps={fps}"])
+            if vf_parts:
+                cmd.extend(["-vf", ",".join(vf_parts)])
             cmd.extend(["-c:v", encoder, "-pix_fmt", "yuv420p", "-r", str(fps), "-g", str(gop)])
             if encoder == "libx264":
                 cmd.extend(["-preset", "ultrafast", "-tune", "zerolatency"])
@@ -380,8 +413,34 @@ class StreamPublisher:
             except (ProcessLookupError, asyncio.TimeoutError):
                 pass
 
+    async def _probe_stream_height(self) -> Optional[int]:
+        """Best-effort ffprobe of RTSP stream height (returns None on timeout/failure)."""
+        if self.source.source_type != "rtsp" or not self.source.url:
+            return None
+        ffprobe_bin = self.ffmpeg_bin.replace("ffmpeg", "ffprobe") if "ffmpeg" in self.ffmpeg_bin else "ffprobe"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                ffprobe_bin,
+                "-v", "error",
+                "-rtsp_transport", self.source.transport,
+                "-select_streams", "v:0",
+                "-show_entries", "stream=height",
+                "-of", "csv=p=0",
+                self.source.url,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+            val = stdout.decode("utf-8", errors="ignore").strip().splitlines()
+            if val and val[0].strip().isdigit():
+                return int(val[0].strip())
+        except Exception:
+            return None
+        return None
+
     async def _run_loop(self) -> None:
         attempt = 0
+        probed_height: Optional[int] = None
         while not self._stop_event.is_set() and not self._shutting_down:
             started_at = time.monotonic()
             ever_published = False
@@ -389,6 +448,16 @@ class StreamPublisher:
             stderr_tail: list[str] = []
 
             try:
+                if (
+                    probed_height is None
+                    and self.allow_transcode
+                    and resolve_target_resolution(self.camera_cfg) is not None
+                    and self.source.source_type == "rtsp"
+                ):
+                    probed_height = await self._probe_stream_height()
+                    if probed_height is not None:
+                        logger.info("[%s] Probed RTSP source height=%dpx", self.cam_id, probed_height)
+
                 ingest_url, output_format = build_ingest_url(
                     self.ingest_base_url,
                     self.camera_cfg.stream_path,
@@ -409,6 +478,7 @@ class StreamPublisher:
                     available_encoders=self.available_encoders,
                     hw_class=self.hw_class,
                     allow_transcode=self.allow_transcode,
+                    source_height=probed_height,
                 )
             except Exception as exc:
                 logger.error("[%s] Failed to build FFmpeg command: %s", self.cam_id, exc)
