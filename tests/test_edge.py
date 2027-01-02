@@ -775,5 +775,61 @@ def test_endpoint_manager_startup_grace_window() -> None:
     assert tr is not None and tr.current == "backup"
 
 
+@pytest.mark.asyncio
+async def test_nvr_shared_channel_max_fps_arbitration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    synced_calls: list[tuple[str, int, Optional[int]]] = []
+
+    async def _fake_sync(
+        cam_id: str,
+        rtsp_url: str,
+        target_fps: int,
+        *,
+        bitrate_kbps: Optional[int] = None,
+        port: int = 443,
+        timeout_sec: float = 5.0,
+    ):
+        from edge.nvr_sync import NvrSyncResult
+
+        synced_calls.append((cam_id, target_fps, bitrate_kbps))
+        return NvrSyncResult(cam_id, 3, "updated", verified=True)
+
+    monkeypatch.setattr("edge.main.sync_camera_substream_from_rtsp", _fake_sync)
+
+    settings = EdgeSettings(
+        bootstrap_api_url="https://api.example.com",
+        state_file=tmp_path / "state.json",
+        local_cameras_file=tmp_path / "local_cameras.yaml",
+        nvr_sync_enabled=True,
+        migrate_stagger_sec=0.0,
+        health_port=0,
+    )
+    shared_url = "rtsp://admin:pass@192.168.1.155:554/cam/realmonitor?channel=4&subtype=1"
+    local_cams = {
+        "gate": LocalCameraSource(source_type="rtsp", url=shared_url),
+        "gaate_2": LocalCameraSource(source_type="rtsp", url=shared_url),
+    }
+    mgr = StreamManager(local_cams, migrate_stagger_sec=0.0, publisher_cls=FakePublisher)  # type: ignore[arg-type]
+    sup = EdgeSupervisor(settings, local_cameras=local_cams, redactor=RedactingFilter(), stream_manager=mgr)
+
+    gate_cfg = ServerCameraConfig(cam_id="gate", stream_path="t/d/gate", fps_target=5, active=True)
+    gaate2_cfg = ServerCameraConfig(cam_id="gaate_2", stream_path="t/d/gaate_2", fps_target=12, active=True)
+
+    # Both share channel=4 -> syncs ONCE to max(5, 12) = 12 FPS (no overwrite back to 5)
+    await sup._sync_nvr_substreams([gaate2_cfg, gate_cfg])
+    assert len(synced_calls) == 1
+    assert synced_calls[0][1] == 12
+
+    # Second pass with same targets -> cached, no redundant NVR write
+    await sup._sync_nvr_substreams([gaate2_cfg, gate_cfg])
+    assert len(synced_calls) == 1
+
+    # If gaate_2 is deactivated, NVR steps back down to 5 FPS for gate
+    gaate2_off = ServerCameraConfig(cam_id="gaate_2", stream_path="t/d/gaate_2", fps_target=12, active=False)
+    await sup._sync_nvr_substreams([gaate2_off, gate_cfg])
+    assert len(synced_calls) == 2
+    assert synced_calls[1][1] == 5
+
+
+
 
 

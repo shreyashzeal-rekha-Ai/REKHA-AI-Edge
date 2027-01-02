@@ -29,6 +29,7 @@ from edge.health import HealthServer
 from edge.logging_utils import RedactingFilter, configure_logging
 from edge.nvr_sync import (
     NvrTimeSyncResult,
+    extract_rtsp_channel,
     is_local_lan_ip,
     sync_camera_substream_from_rtsp,
     sync_nvr_time_from_rtsp,
@@ -95,7 +96,7 @@ class EdgeSupervisor:
         self._pending_migration: Optional[FailoverTransition] = None
         self._health_server: Optional[HealthServer] = None
         self._warned_no_server_cameras = False
-        self._nvr_synced_targets: dict[str, tuple[int, Optional[int]]] = {}
+        self._nvr_synced_targets: dict[tuple[str, int], tuple[int, Optional[int]]] = {}
         self._nvr_time_last_checked: dict[str, float] = {}
         self._nvr_time_status: dict[str, NvrTimeSyncResult] = {}
 
@@ -250,6 +251,61 @@ class EdgeSupervisor:
 
         return False
 
+    async def _sync_nvr_substreams(self, cameras: list[Any]) -> None:
+        """Sync NVR ExtraFormat[0] per (nvr_host, channel_index) using max(target_fps) across shared cameras."""
+        if not self.settings.nvr_sync_enabled or self._shutting_down:
+            return
+        # Group active RTSP cameras by (nvr_host, channel_index) so a lower-FPS camera
+        # sharing the same NVR channel never overwrites a higher-FPS camera's NVR setting.
+        grouped: dict[tuple[str, int], dict[str, Any]] = {}
+        for cam in cameras:
+            if not cam.active:
+                continue
+            local_src = self.local_cameras.get(cam.cam_id)
+            rtsp_url = (local_src.url if local_src and local_src.source_type == "rtsp" else None) or (
+                cam.source_url if cam.source_type == "rtsp" else None
+            )
+            if not rtsp_url:
+                continue
+            host = urlparse(rtsp_url).hostname or ""
+            ch_idx = extract_rtsp_channel(rtsp_url)
+            if not host or ch_idx is None:
+                continue
+            target_fps = cam.edge_send_fps if cam.edge_send_fps is not None else cam.fps_target
+            bitrate = local_src.bitrate_kbps if local_src else None
+            key = (host, ch_idx)
+            entry = grouped.get(key)
+            if entry is None:
+                grouped[key] = {
+                    "cam_ids": [cam.cam_id],
+                    "rtsp_url": rtsp_url,
+                    "fps": target_fps,
+                    "bitrate": bitrate,
+                }
+            else:
+                entry["cam_ids"].append(cam.cam_id)
+                if target_fps > entry["fps"]:
+                    entry["fps"] = target_fps
+                    entry["rtsp_url"] = rtsp_url
+                if bitrate is not None and (entry["bitrate"] is None or bitrate > entry["bitrate"]):
+                    entry["bitrate"] = bitrate
+
+        for key, entry in grouped.items():
+            sig = (entry["fps"], entry["bitrate"])
+            if self._nvr_synced_targets.get(key) == sig:
+                continue
+            label = "+".join(sorted(entry["cam_ids"]))
+            result = await sync_camera_substream_from_rtsp(
+                label,
+                entry["rtsp_url"],
+                entry["fps"],
+                bitrate_kbps=entry["bitrate"],
+                port=self.settings.nvr_sync_port,
+                timeout_sec=self.settings.nvr_sync_timeout_sec,
+            )
+            if result.status in ("unchanged", "skipped") or (result.status == "updated" and result.verified):
+                self._nvr_synced_targets[key] = sig
+
     async def heartbeat_once(self) -> int:
         """Execute a single heartbeat cycle. Returns sleep interval in seconds."""
         if self._shutting_down or self._stop_event.is_set():
@@ -331,30 +387,7 @@ class EdgeSupervisor:
                 except Exception:
                     pass
 
-        if self.settings.nvr_sync_enabled and not self._shutting_down:
-            for cam in resp.cameras:
-                if not cam.active:
-                    continue
-                local_src = self.local_cameras.get(cam.cam_id)
-                rtsp_url = (local_src.url if local_src and local_src.source_type == "rtsp" else None) or (
-                    cam.source_url if cam.source_type == "rtsp" else None
-                )
-                if not rtsp_url:
-                    continue
-                target_fps = cam.edge_send_fps if cam.edge_send_fps is not None else cam.fps_target
-                sig = (target_fps, local_src.bitrate_kbps if local_src else None)
-                if self._nvr_synced_targets.get(cam.cam_id) == sig:
-                    continue
-                result = await sync_camera_substream_from_rtsp(
-                    cam.cam_id,
-                    rtsp_url,
-                    target_fps,
-                    bitrate_kbps=local_src.bitrate_kbps if local_src else None,
-                    port=self.settings.nvr_sync_port,
-                    timeout_sec=self.settings.nvr_sync_timeout_sec,
-                )
-                if result.status in ("unchanged", "skipped") or (result.status == "updated" and result.verified):
-                    self._nvr_synced_targets[cam.cam_id] = sig
+        await self._sync_nvr_substreams(resp.cameras)
 
         if self.settings.nvr_time_sync_enabled and not self._shutting_down:
             now_mono = time.monotonic()
